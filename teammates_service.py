@@ -15,6 +15,9 @@ import threading
 import time
 from uuid import uuid4
 
+from .acp_lifecycle import SUPERVISED, AcpHandle, AcpLifecycle
+from .context_review import ContextReview, automatic_context
+from .quota_snapshot import quota_for, read_snapshot
 from .teammates_config import canonical_lane, parse
 from .teammates_host import BoardMissing
 from .teammates_store import INSTANCE_ID
@@ -106,6 +109,14 @@ def state_name(state):
 def pid_alive(pid):
     if not isinstance(pid, int) or pid <= 0:
         return False
+    if os.name == 'nt':
+        # os.kill(pid, 0) can terminate a Windows process, not probe it.
+        import psutil
+        try:
+            return psutil.pid_exists(pid)
+        except (PermissionError, psutil.AccessDenied):
+            # Inaccessible does not imply dead: never take over its claim.
+            return True
     try:
         os.kill(pid, 0)
         return True
@@ -122,6 +133,10 @@ def public_row(row, summary_budget=8000):
             'summary', 'summary_chars', 'role_hash', 'error', 'result_hash', 'api_calls', 'duration_seconds', *TOKEN_KEYS)
     result = {key: row.get(key) for key in keys}
     result.update(ok=True, unsupported=json.loads(row.get('unsupported') or '[]'))
+    if row.get('session_mode') is not None:
+        result.update(session_mode=row['session_mode'], parent_run_id=row.get('parent_run_id'))
+    if row.get('usage_source') is not None:
+        result.update({key: row.get(key) for key in ('tokens_total', 'usage_source', 'usage_issue')})
     result['summary'] = clip(result['summary'], summary_budget)
     original_chars = row.get('summary_chars')
     if original_chars is None:
@@ -196,6 +211,8 @@ class TeammatesService:
         self._seen, self._notices = {}, {}
         self._token_lock = threading.Lock()
         self._child_sessions, self._token_usage = {}, {}
+        from .teammates_consent import Consent
+        self.consent = Consent(self)
 
     def subagent_start(self, *, child_session_id=None, child_subagent_id=None, **kwargs):
         if not child_session_id or child_subagent_id is None:
@@ -219,6 +236,11 @@ class TeammatesService:
                 previous = totals.get(column, 0)
                 totals[column] = receipt_int(previous + value) if previous is not None and value is not None else None
 
+    def recover(self):
+        from .recovery import recover
+        with _sweep_lock, self.store_factory() as store:
+            recover(self, store)
+
     def _sweep(self):
         with _sweep_lock, self.store_factory() as store:
             if store.path and store.path in _swept_paths:
@@ -227,6 +249,8 @@ class TeammatesService:
             # UNKNOWN from another session. check() resolves those rows in their own session.
             foreign_live = False
             for row in store.running():
+                if 'birth' in json.loads(row['kanban_claim'] or '{}'):
+                    continue  # Supervised owner checks include birth and board identity.
                 if row['instance_id'] == INSTANCE_ID or row['pid'] == os.getpid():
                     continue
                 if pid_alive(row['pid']):
@@ -243,7 +267,7 @@ class TeammatesService:
         if not row['handle_json']:
             return True
         handle = self.host.handle_from_dict(json.loads(row['handle_json']))
-        return state_name(self.host.service.status(handle).state) == 'UNKNOWN'
+        return state_name(self.host.service_for(handle).status(handle).state) == 'UNKNOWN'
 
     def _get(self, session_id, run_id):
         self._sweep()
@@ -295,6 +319,8 @@ class TeammatesService:
             return error('config_error', '; '.join(config['invalid_teammates'][teammate]))
         if teammate not in config['teammates']:
             return error('unknown_teammate')
+        if 'access' in config['teammates'][teammate]:
+            return error('preview_only', 'Use a scoped assignment with board, card, time_limit_seconds and acceptance_check.')
 
     def _at_live_cap(self, session_id, config):
         self._sweep()
@@ -332,8 +358,12 @@ class TeammatesService:
         if type(wait_seconds) is not int or not 0 <= wait_seconds <= 300:
             return error('invalid_chain', 'wait_seconds must be an integer from 0 to 300')
         config = parse(self.config_reader())
+        if config['supervised'] and config['config_errors']:
+            return error('config_error')
         for step in steps:
             refusal = self._teammate_error(config, step['teammate'])
+            if not start and refusal and refusal['error'] == 'preview_only':
+                continue
             if refusal:
                 return dict(refusal, message=f"{step['teammate']}: {refusal['message']}")
         if not self.host.kanban_available:
@@ -404,6 +434,8 @@ class TeammatesService:
             'Give each card to its teammate with teammate_assign(kanban_task=…, teammate=…) when it is ready; '
             'approve each card in Review with kanban_complete(task_id=…, summary=…). '
             "A card's teammate receives its parent cards' results automatically."))
+        if config['supervised']:
+            result['note'] = 'Plan only. Supply each assignment separately with its brief and scope.'
         if start:
             result['started'] = self.assign(session_id, steps[0]['teammate'], steps[0]['title'],
                                             kanban_task=cards[0]['kanban_task'], parent_agent=parent_agent,
@@ -470,6 +502,8 @@ class TeammatesService:
         if not self.host.kanban_available:
             return error('kanban_unavailable')
         config = parse(self.config_reader())
+        if config['supervised']:
+            return error('preview_only', 'Use a scoped revision with board, card, explicit goal, time_limit_seconds and acceptance_check.')
         if self.host.lane_is_profile(config['lane']) is True:
             return error('lane_is_profile')
         if self._at_live_cap(session_id, config):
@@ -692,6 +726,12 @@ class TeammatesService:
             handle = self.host.service.launch(self.host.launch_request(**kwargs))
         except Exception as exc:
             return self._launch_failed(run_id, None, claim, kanban_task, exc, board=board)
+        return self._record_launch(session_id, teammate, goal, kanban_task, board, claim, run_id,
+                                   handle, teammate_config, unsupported, role_receipt,
+                                   cap=config['max_live_runs'], ttl=config['claim_ttl_seconds'])
+
+    def _record_launch(self, session_id, teammate, goal, kanban_task, board, claim, run_id, handle,
+                       teammate_config, unsupported, role_receipt, *, cap, ttl, admission=None):
         try:
             row = dict(run_id=run_id, teammate=teammate, owner_session_id=session_id,
                        goal=goal, status='running', subagent_id=handle.subagent_id,
@@ -701,17 +741,30 @@ class TeammatesService:
                        kanban_task=kanban_task, kanban_board=board if kanban_task else None, kanban_claim=json.dumps(claim) if claim else None,
                        parent_session_key=self.host.completion_target()[0],
                        created_at=self.clock(), role_hash=role_receipt)
+            if isinstance(handle, AcpHandle) and handle.provider == 'agy-acp':
+                from .acp_sessions import launch_metadata
+                row.update(launch_metadata(teammate_config))
             # In-process the lock covers launch + insert. Across processes the conditional insert
             # rejects the extra run, but its child may already have started and is cancelled at once.
             with self.store_factory() as store:
-                admitted = store.admit(row, config['max_live_runs'])
+                admitted = store.admit(row, cap)
+            if admission is not None:
+                admission.close()  # Row visible; never hold the reservation during worker startup.
             if not admitted:
                 self._launch_failed(run_id, handle, claim, kanban_task, RuntimeError('capacity exhausted'), row=row, board=board)
                 return error('too_many_live_runs')
             self._owners[run_id] = session_id
-            self.start_monitor(row, handle, config['claim_ttl_seconds'] if kanban_task else None)
+            if isinstance(handle, AcpHandle):
+                self.host.service_for(handle).start(handle)
+            self.start_monitor(row, handle, ttl if kanban_task else None)
         except Exception as exc:
-            return self._launch_failed(run_id, handle, claim, kanban_task, exc, board=board)
+            failure = None
+            if claim and claim.get('supervised'):
+                failure = dict(run_id=run_id, teammate=teammate, owner_session_id=session_id,
+                               goal=goal, kanban_task=kanban_task, kanban_board=board,
+                               requested_route=teammate_config['route'], requested_effort=teammate_config['reasoning_effort'],
+                               created_at=self.clock(), role_hash=role_receipt)
+            return self._launch_failed(run_id, handle, claim, kanban_task, exc, row=failure, board=board)
         return {key: value for key, value in public_row(row).items()
                 if key in {'ok', 'run_id', 'teammate', 'status', 'provider', 'model', 'unsupported', 'kanban_task'}}
 
@@ -722,13 +775,14 @@ class TeammatesService:
                         'plugin toolsets to teammates')
         if handle is not None:
             with suppress(Exception):
-                self.host.service.cancel(handle, reason=clip(message, 500))
+                self.host.service_for(handle).cancel(handle, reason=clip(message, 500))
         if claim:
             with suppress(Exception), self._connection(board) as conn:
                 self.host.block_task(conn, task_id, reason=clip(message, 500), expected_run_id=claim['kanban_run_id'])
         with suppress(Exception), self.store_factory() as store:
             won = store.finish(run_id, 'cancelled', completed_at=self.clock(), error=message)
             if not won and row is not None:
+                row = dict(instance_id=INSTANCE_ID, pid=os.getpid()) | row
                 store.insert(dict(row, status='cancelled', completed_at=self.clock(), error=message))
         return error('launch_failed', message)
 
@@ -738,38 +792,60 @@ class TeammatesService:
         if row['status'] == 'running' and row.get('handle_json') and row['pid'] == os.getpid() and not self.host.isolated:
             with suppress(Exception):
                 handle = self.host.handle_from_dict(json.loads(row['handle_json']))
-                if state_name(self.host.service.status(handle).state) == 'PENDING':
+                if state_name(self.host.service_for(handle).status(handle).state) == 'PENDING':
                     value['status'] = 'queued'
         return value
 
     @safe
-    def check(self, session_id, run_id, wait_seconds=0, *, offset=_NO_OFFSET, _skip_handoff=False):
+    def check(self, session_id, run_id, wait_seconds=0, *, offset=_NO_OFFSET, board=None, _skip_handoff=False):
         if self.host.isolated:
             return error('unsupported_isolation', ISOLATION_MESSAGE)
         if offset is None:  # an explicit null means "not given", like wait_seconds
             offset = _NO_OFFSET
         if offset is not _NO_OFFSET and (type(offset) is not int or offset < 0):
             return error('invalid_offset', 'offset must be an integer greater than or equal to 0')
-        row = self._get(session_id, run_id)
+        selected = None
+        if board is not None and parse(self.config_reader())['supervised']:
+            selected, refusal = self._select_board(board)
+            if refusal:
+                return refusal
+
+        def lookup():
+            row = self._get(session_id, run_id)
+            if selected is None:
+                return row
+            if row is not None:
+                return row if row['kanban_board'] == selected else None
+            if not session_id:
+                return None
+            with self.store_factory() as store:
+                return store.get_for_board(run_id, selected)
+
+        def reply():
+            current = lookup()
+            return self._check_reply(current, offset) if current is not None else error('unknown_run')
+
+        row = lookup()
         if row is None:
             return error('unknown_run')
         if row['status'] != 'running':
             self._observe(row)
             if not _skip_handoff:
                 self._handoff(row)
-            return self._check_reply(self._get(session_id, run_id), offset)
-        self._owners[run_id] = session_id
+            return reply()
+        self._owners[run_id] = row['owner_session_id']
         if row['instance_id'] != INSTANCE_ID:
             if row['pid'] != os.getpid() and pid_alive(row['pid']):
-                return dict(self._check_reply(row, offset), note='owned_by_other_process')
+                value = reply() if selected is not None else self._check_reply(row, offset)
+                return dict(value, note='owned_by_other_process') if value.get('ok') else value
             if self._dead_owner(row):
                 with self.store_factory() as store:
                     store.finish(run_id, 'interrupted', completed_at=self.clock(), error=RESTART_ERROR)
-                return self._check_reply(self._get(session_id, run_id), offset)
+                return reply()
         if row['status'] == 'running':
             handle = self.host.handle_from_dict(json.loads(row['handle_json']))
             wait_seconds = max(0, min(60, float(wait_seconds)))
-            service = self.host.service
+            service = self.host.service_for(handle)
             if wait_seconds > 0:
                 service.wait(handle, timeout_seconds=wait_seconds)
             state = 'RUNNING'
@@ -780,7 +856,7 @@ class TeammatesService:
                 self.finalize(run_id, result, _skip_handoff=_skip_handoff)
             elif state == 'UNKNOWN':
                 self._unknown(row, _skip_handoff=_skip_handoff)
-        return self._check_reply(self._get(session_id, run_id), offset)
+        return reply()
 
     def _check_reply(self, row, offset):
         value = self._observe(row)
@@ -874,6 +950,12 @@ class TeammatesService:
             row = self._get(owner, run_id)
             if row is None:
                 return error('unknown_run')
+            external = isinstance(result.handle, AcpHandle)
+            if external and not result.handle.matches(row):
+                return error('handle_mismatch')
+            if not external and (row.get('provider') in ('agy-acp', 'bifrost-local', 'bifrost-free')
+                    or json.loads(row.get('handle_json') or '{}').get('kind') in SUPERVISED):
+                return error('handle_mismatch')
             summary, failure = clip(result.summary, 8000), clip(result.error_message, 2000)
             summary_chars = len(result.summary) if result.summary is not None else None
             summary_clipped = len(summary or '') < (summary_chars or 0)
@@ -889,25 +971,39 @@ class TeammatesService:
             if duration is not None and (not math.isfinite(duration) or not 0 <= duration <= 1e12):
                 duration = None
             stopped = row.get('stop_requested_at')
-            if stopped is not None and (result.completed_at is None or result.completed_at >= stopped):
+            if stopped is not None and (external or result.completed_at is None or result.completed_at >= stopped):
                 if status == 'succeeded':
                     summary = clip(summary, 7950) or ''
                     summary_clipped = len(summary) < (summary_chars or 0)
                     summary += '\ncompleted after stop was requested'
                 status, failure = 'cancelled', row['stop_reason'] or failure
             with self._token_lock, self.store_factory() as store:
-                child_session = next((sid for sid, subid in self._child_sessions.items()
-                                      if subid == row['subagent_id']), None)
-                tokens = self._token_usage.get(child_session, {})
+                if external:
+                    tokens = usage if isinstance(usage, dict) else {}
+                    evidence = dict(tokens_total=receipt_int(tokens.get('tokens_total')),
+                                    usage_source=tokens.get('usage_source', 'missing'),
+                                    usage_issue=tokens.get('usage_issue'))
+                    if row['provider'] == 'agy-acp':
+                        # Commit the capability only in the winning terminal CAS, after stop adjudication.
+                        if status == 'succeeded' and not failure:
+                            evidence['acp_session_id'] = fields.get('acp_session_id')
+                        if fields.get('session_mode') == 'fresh':
+                            evidence.update(session_mode='fresh', parent_run_id=None)
+                else:
+                    child_session = next((sid for sid, subid in self._child_sessions.items()
+                                          if subid == row['subagent_id']), None)
+                    tokens = self._token_usage.get(child_session, {})
+                    evidence = {}
                 won = store.finish(run_id, status, summary=summary, error=failure,
                                    full_result=result.summary if summary_clipped else None,
                                    result_hash=result.result_hash, provider=result.handle.provider,
                                    model=result.handle.model, completed_at=result.completed_at or self.clock(),
                                    api_calls=api_calls, duration_seconds=duration,
                                    summary_chars=summary_chars, summary_clipped=int(summary_clipped),
-                                   **{key: receipt_int(tokens.get(key)) for key in TOKEN_KEYS})
-                self._child_sessions.pop(child_session, None)
-                self._token_usage.pop(child_session, None)
+                                   **evidence, **{key: receipt_int(tokens.get(key)) for key in TOKEN_KEYS})
+                if not external:
+                    self._child_sessions.pop(child_session, None)
+                    self._token_usage.pop(child_session, None)
         self._completion(dict(row, status=status), won, notify)
         if not _skip_handoff:
             self._handoff(row, wait_for_lock=notify)
@@ -1091,7 +1187,9 @@ class TeammatesService:
         status, run_id = row['status'], row['run_id']
         with self._connection(row.get('kanban_board')) as conn:
             task = self.host.get_task(conn, row['kanban_task'])
-            if task is None or task.current_run_id != claim['kanban_run_id']:
+            from .recovery import owns
+            if (task is None or task.current_run_id != claim['kanban_run_id']
+                    or not owns(conn, task, run_id, claim)):
                 return 'review_refused:ownership lost' if status == 'succeeded' else 'block_refused'
             if status == 'succeeded':
                 result = public_row(row, 4000)
@@ -1117,7 +1215,7 @@ class TeammatesService:
             heartbeat, failures = bool(row['kanban_task']), 0
             while True:
                 try:
-                    service = self.host.service
+                    service = self.host.service_for(handle)
                     terminal = service.wait(handle, timeout_seconds=interval)
                     state = state_name(terminal.state)
                     if state == 'UNKNOWN':
@@ -1139,6 +1237,8 @@ class TeammatesService:
                         except BoardMissing:
                             heartbeat = False  # board removed: the claim is gone; keep watching the run
                         if not heartbeat:
+                            if isinstance(handle, AcpHandle):
+                                service.cancel(handle, reason='Claim lost')
                             with self.store_factory() as store:
                                 store.update_if(row['run_id'], 'running', kanban_outcome='claim_lost')
                     failures = 0
@@ -1177,6 +1277,8 @@ class TeammatesService:
             return error('unknown_run')
         if row['status'] != 'running':
             return error('not_running')
+        if json.loads(row.get('kanban_claim') or '{}').get('supervised'):
+            return error('approval_required', 'Supervised attempts cannot be steered.')
         if not isinstance(text, str) or not text.strip() or len(text) > 4000:
             return error('invalid_message')
         if self.host.features()['steer'] == 'lifecycle':
@@ -1197,6 +1299,8 @@ class TeammatesService:
         if row['status'] != 'running':
             return error('already_terminal')
         handle = self.host.handle_from_dict(json.loads(row['handle_json']))
+        if isinstance(handle, AcpHandle) and not handle.matches(row):
+            return error('handle_mismatch')
         reason = str(reason or '')[:500]
         with self._stop_lock:
             with self.store_factory() as store:
@@ -1204,9 +1308,12 @@ class TeammatesService:
                                            stop_reason=reason)
             accepted = False
             try:
-                result = self.host.service.cancel(handle, reason=reason)
+                result = self.host.service_for(handle).cancel(handle, reason=reason)
                 value = as_dict(result)
                 accepted = bool(value.get('accepted'))
+                if isinstance(handle, AcpHandle) and recorded and state_name(result.state) in TERMINAL:
+                    # The process is done but the result has not committed. Stop wins.
+                    value['accepted'] = accepted = True
             finally:
                 # A refused repeat leaves the intent an earlier accepted stop recorded.
                 if recorded and not accepted:
@@ -1250,6 +1357,7 @@ class TeammatesService:
                 return error('unknown_teammate')
             if selected in config['invalid_teammates']:
                 return error('config_error', '; '.join(config['invalid_teammates'][selected]))
+        snapshot = read_snapshot() if config['supervised'] else None
         teammates = []
         for name, teammate in config['teammates'].items():
             if name in config['invalid_teammates'] or (selected is not None and name != selected):
@@ -1258,10 +1366,34 @@ class TeammatesService:
                                   **{k: v for k, v in teammate.items() if k != 'instructions'},
                                   unsupported=[key for key in ('route', 'reasoning_effort')
                                                if teammate[key] is not None and not features[key]]))
+            if config['supervised']:
+                teammates[-1].update(preview_only=True, launch_toolsets=[],
+                                     quota=quota_for(snapshot, teammate['route'], teammate['model']))
+                if teammate['route'] == 'agy-acp':
+                    teammates[-1]['unsupported'] = []  # Native feature probes do not describe ACP.
+                    acp = self.host.acp
+                    if (isinstance(acp, AcpLifecycle) and acp.supports_role(teammate)
+                            and not config['config_errors'] and not self.host.isolated):
+                        teammates[-1].update(preview_only=False, admission='automatic')
+                elif teammate['route'] in ('bifrost-local', 'bifrost-free'):
+                    from .bifrost_runner import runner_for
+                    if not self.host.isolated and not config['config_errors'] and runner_for(self.host, teammate):
+                        teammates[-1].update(preview_only=False, admission='automatic', unsupported=[])
+                elif teammate.get('staged_writer'):
+                    from .codex_writer import automatic_writer
+                    if (not self.host.isolated and not config['config_errors']
+                            and automatic_writer(getattr(self.host, 'writer', None), teammate)):
+                        teammates[-1].update(preview_only=False, admission='automatic', unsupported=[])
+                elif (isinstance(self.host.reviewer, ContextReview) and self.host.reviewer.supports_role(teammate)
+                      and not self.host.isolated and not config['config_errors']):
+                    if automatic_context(self.host.reviewer, teammate):
+                        teammates[-1].update(preview_only=False, admission='automatic', unsupported=[])
+                    elif callable(getattr(self.host.ctx, 'ask_choice', None)):
+                        teammates[-1].update(preview_only=False, admission='context only', unsupported=[])
             if selected is not None:
                 delegation, delegation_sources = self.host.delegation_settings()
                 teammates[-1].update(definition=teammate,
-                                     launch_toolsets=teammate['toolsets'] or 'inherits parent',
+                                     launch_toolsets=[] if config['supervised'] else teammate['toolsets'] or 'inherits parent',
                                      delegation=delegation, delegation_sources=delegation_sources)
         with self.store_factory() as store:
             filters = dict(teammate=selected, status=status, search=search, since=since)
@@ -1292,8 +1424,12 @@ class TeammatesService:
         # Bound valid JSON by removing oldest/list-tail entries, never slicing serialized JSON.
         stats_entries = [entry for entry in teammates if 'stats' in entry]
         stats_total = len(stats_entries)
-        trim_lists = ((invalid, runs, lane['open_tasks'], value['config_errors'], stats_entries) if selected is not None else
-                      (runs, lane['open_tasks'], value['config_errors'], stats_entries, teammates, invalid))
+        if config['supervised']:
+            value['provider_status'] = snapshot or 'unknown'
+        optional = [value] if 'provider_status' in value else []
+        optional.extend(entry for entry in teammates if 'quota' in entry)
+        common = (runs, lane['open_tasks'], value['config_errors'], stats_entries, optional)
+        trim_lists = (invalid, *common) if selected is not None else (*common, teammates, invalid)
         open_cards = sum(lane_counts.get(status, 0) for status in ('ready', 'running', 'review', 'blocked'))
 
         def annotate():
@@ -1318,6 +1454,8 @@ class TeammatesService:
                     entry = entries.pop()
                     if entries is stats_entries:
                         entry.pop('stats', None)
+                    elif entries is optional:
+                        entry.pop('provider_status' if entry is value else 'quota')
                     break
             else:
                 # Last resort for an explained teammate: halve its instructions, flagged, before overflowing.

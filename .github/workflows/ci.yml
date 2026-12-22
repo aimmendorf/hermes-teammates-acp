@@ -2,10 +2,8 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
-  # Weekly run against Hermes main catches upstream drift between pushes.
-  schedule:
-    - cron: "17 3 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -15,52 +13,60 @@ concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  # Hermes build the plugin is tested against. Bump deliberately (see README "Compatibility").
-  HERMES_UPSTREAM_REPO: NousResearch/hermes-agent
-  HERMES_UPSTREAM_SHA: 1078a4e5f363472c43a50c6738e47e54eab2940c
-
 jobs:
   hermes:
-    name: Against Hermes (${{ matrix.target }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        target: [pinned, main]
+        os: [windows-latest, ubuntu-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      HERMES_DISABLE_LAZY_INSTALLS: '1'
+      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v4
         with:
           path: plugin
           fetch-depth: 0
-      - name: Resolve Hermes ref
-        id: pin
-        run: |
-          if [ "${{ matrix.target }}" = pinned ]; then echo "ref=$HERMES_UPSTREAM_SHA" >> "$GITHUB_OUTPUT"; else echo "ref=main" >> "$GITHUB_OUTPUT"; fi
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          repository: ${{ env.HERMES_UPSTREAM_REPO }}
-          ref: ${{ steps.pin.outputs.ref }}
+          repository: NousResearch/hermes-agent
+          ref: v1.0.8
           path: hermes
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v6
-      - name: Install Hermes from its own lockfile
+      - name: Install Hermes and test dependencies
+        working-directory: hermes
         run: |
-          cd hermes
           uv sync --frozen --no-dev
-          uv pip install --python .venv/bin/python pytest pytest-timeout
-      - name: hermes plugins validate (catalog admission checks)
+          uv pip install pytest pytest-timeout agent-client-protocol pyyaml
+      - name: Validate standalone plugin
         env:
-          HERMES_HOME: ${{ runner.temp }}/hermes-home
-        run: hermes/.venv/bin/hermes plugins validate --install-deps plugin
-      - name: Tests inside a real Hermes install
+          HERMES_HOME: ${{ runner.temp }}/hermes-validate
+        run: uv run --project hermes --no-sync hermes plugins validate --install-deps plugin
+      - name: Offline fork suite
+        working-directory: plugin
         env:
-          HERMES_HOME: ${{ runner.temp }}/hermes-home
-        run: cd plugin && ../hermes/.venv/bin/python -m pytest -q -p no:cacheprovider
-      - name: Historical identity and record checks (must run with tags)
-        env:
-          HERMES_HOME: ${{ runner.temp }}/hermes-home
-        run: cd plugin && ../hermes/.venv/bin/python -m pytest -v -p no:cacheprovider tests/bench_slice2/test_historical_identity.py
-      - name: No self-updater, no runtime code fetch
+          HERMES_HOME: ${{ runner.temp }}/hermes-tests
+          HERMES_KANBAN_HOME: ${{ runner.temp }}/hermes-tests
+          TEAMMATES_WINDOWS_JOB_TESTS: ${{ runner.os == 'Windows' && '1' || '0' }}
         run: |
-          bad=$(grep -rlE "releases/latest|raw\.githubusercontent\.com|pip install|urlopen\(" --include='*.py' plugin --exclude-dir=tests --exclude-dir=bench || true)
-          if [ -n "$bad" ]; then echo "self-updater / runtime fetch pattern in: $bad"; exit 1; fi
+          uv run --project ../hermes --no-sync python -m pytest -q -p no:cacheprovider \
+            tests/test_acp_*.py tests/test_bifrost.py tests/test_consent.py \
+            tests/test_quota_snapshot.py tests/test_routes.py tests/test_workflow_skill.py \
+            tests/test_lane_hint.py tests/test_service.py tests/test_v140_full_results.py tests/test_v160_board.py
+      - name: No self-updater, no runtime code fetch
+        working-directory: plugin
+        run: |
+          if git grep -nE 'releases/latest|raw\.githubusercontent\.com|pip install|urlopen\(' \
+              -- '*.py' ':!tests/**' ':!bench/**'; then
+            echo 'Self-updater or runtime code fetch detected.' >&2
+            exit 1
+          else
+            # Only exit 1 means no matches. Treat scanner errors as failures.
+            test "$?" -eq 1
+          fi

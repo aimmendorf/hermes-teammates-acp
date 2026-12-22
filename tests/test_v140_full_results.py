@@ -130,7 +130,7 @@ def test_v4_database_upgrades_and_old_result_still_checks(rig, tmp_path):
     # A row clipped before the upgrade has only its summary: paging must not present that as complete.
     assert page['next_offset'] is None and page['full_result_truncated'] is True
     with rig.service.store_factory() as store:
-        assert store.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == '5'
+        assert store.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == '6'
         assert store.result('old') is None
 
 

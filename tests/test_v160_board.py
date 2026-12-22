@@ -13,7 +13,8 @@ STEPS = [{'title': 'Research', 'teammate': 'worker'}, {'title': 'Write', 'teamma
 
 @pytest.fixture
 def boards(rig, monkeypatch, tmp_path):
-    from tools import kanban_tools  # register real core handlers
+    from importlib import import_module
+    import_module('tools.kanban_tools')  # register real core handlers
     from tools.registry import registry
     monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path / 'boards'))
     for board in ('client-a', 'client-b'):
@@ -53,6 +54,16 @@ def tasks(rig, board):
 def call(rig, name, **args):
     from hermes_teammates.teammates_tools import handler
     return json.loads(handler(name, lambda: rig.service)(args, session_id='s'))
+
+
+def test_board_check_keeps_ordinary_claim_owner_only(boards):
+    run = call(boards, 'teammate_assign', teammate='worker', kanban_task=create(boards), board='client-b')
+    rid = run['run_id']
+    assert boards.service.check('another', rid, board='client-b')['error'] == 'unknown_run'
+    boards.raw['teammates'] = {'worker': {'access': 'read_only', 'route': 'agy-acp'}}
+    assert boards.service.check('another', rid, board='client-b')['error'] == 'unknown_run'
+    assert boards.service.check('s', rid)['status'] == 'running'
+    assert boards.service._owners[rid] == 's'
 
 
 @pytest.mark.parametrize('finish', ['check', 'wait', 'retry'])

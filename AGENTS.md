@@ -17,24 +17,30 @@ Hermes Teammates adds an operator-defined roster of named subagents to Hermes Ag
 - `skills/teammates-report-problem/SKILL.md`: the report-a-problem skill, registered by `__init__.py`. Its report headings must match `.github/ISSUE_TEMPLATE/bug_report.yml`.
 - `skills/teammates-workflow/SKILL.md`: the working playbook skill (runs, chains, Review approval, routes and effort), registered by `__init__.py`. Keep it in step with the tools and the README's Compatibility table; `tests/test_workflow_skill.py` checks that the tools and error codes it names exist, that arguments it passes as `name=` exist, and that the limits it states match the schemas.
 - `tests/`: isolated fixtures, regression tests and offline benchmark mechanics.
-- `.github/workflows/ci.yml`: pinned/main Hermes validation and tests.
+- `.github/workflows/ci.yml`: Windows and Ubuntu validation against the pinned Hermes tag.
 
 ## Setup and checks
 
-CI (`.github/workflows/ci.yml`) runs the tests inside a real Hermes install, cloned next to this repository:
+CI pins Hermes `v1.0.8`. From this checkout in Bash (Git Bash on Windows), with a fresh sibling directory:
 
 ```bash
-git clone https://github.com/NousResearch/hermes-agent.git ../hermes
-git -C ../hermes checkout "$(sed -n 's/^  HERMES_UPSTREAM_SHA: //p' .github/workflows/ci.yml)"   # the pinned commit CI uses
-(cd ../hermes && uv sync --frozen --no-dev && uv pip install --python .venv/bin/python pytest pytest-timeout)
+git clone --branch v1.0.8 --depth 1 https://github.com/NousResearch/hermes-agent.git ../hermes
+(cd ../hermes && uv sync --frozen --no-dev && uv pip install pytest pytest-timeout agent-client-protocol pyyaml)
 export HERMES_HOME="$(mktemp -d)"
-export HERMES_DISABLE_LAZY_INSTALLS=1   # stops Hermes re-syncing or rebuilding its own tree mid-run
-../hermes/.venv/bin/hermes plugins validate --install-deps .
-../hermes/.venv/bin/python -m pytest -q -p no:cacheprovider
+if [[ "$OSTYPE" == msys* ]]; then
+  HERMES_HOME="$(cygpath -am "$HERMES_HOME")"
+  export TEAMMATES_WINDOWS_JOB_TESTS=1
+fi
+export HERMES_KANBAN_HOME="$HERMES_HOME" HERMES_DISABLE_LAZY_INSTALLS=1 PYTHONUTF8=1
+uv run --project ../hermes --no-sync hermes plugins validate --install-deps .
+uv run --project ../hermes --no-sync python -m pytest -q -p no:cacheprovider \
+  tests/test_acp_*.py tests/test_bifrost.py tests/test_consent.py tests/test_quota_snapshot.py \
+  tests/test_routes.py tests/test_workflow_skill.py tests/test_lane_hint.py tests/test_service.py \
+  tests/test_v140_full_results.py tests/test_v160_board.py
 ```
 
-CI runs this against both the pinned Hermes commit and main, and rejects self-updaters and runtime code-fetch patterns. The
-`bench` tests accept only the approved Hermes commits named in `tests/conftest.py`, so run them against the pinned checkout.
+CI also rejects self-updaters and runtime code downloads. The historical `bench` tests require their own
+approved Hermes commits and fixtures; they are not part of the fork's CI suite.
 
 ## Rules
 
@@ -50,10 +56,10 @@ CI runs this against both the pinned Hermes commit and main, and rejects self-up
 
 ## Filing issues
 
-- Search first: `gh issue list -R 100yenadmin/hermes-teammates --state all --search "<key words>"`.
+- Search first: `gh issue list -R aimmendorf/hermes-teammates-acp --state all --search "<key words>"`.
 - Use the bug form headings: What happened, What you expected, Steps to reproduce, Plugin version, Hermes version, Where it happened, Operating system, Diagnostics, Relevant log lines.
 - Maintainers filing from the CLI always pass labels: `--label bug,triage-pending` (or `triaged` once triaged), plus `agent-drafted` when an agent wrote it.
 
 ## Security
 
-Report vulnerabilities privately: https://github.com/100yenadmin/hermes-teammates/security/advisories/new
+Report vulnerabilities privately: https://github.com/aimmendorf/hermes-teammates-acp/security/advisories/new

@@ -2,7 +2,7 @@
 
 ## Reporting
 
-[Open a private security advisory](https://github.com/100yenadmin/hermes-teammates/security/advisories/new).
+[Open a private security advisory](https://github.com/aimmendorf/hermes-teammates-acp/security/advisories/new).
 
 We aim to acknowledge reports within 3 business days and to share a decision or fix plan within 14 days.
 

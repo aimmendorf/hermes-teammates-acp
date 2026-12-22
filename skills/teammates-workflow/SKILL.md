@@ -14,13 +14,71 @@ definition, budgets or permissions yourself.
 
 - Use a **teammate** when the work fits a standing role (a reviewer, a researcher, a writer): its instructions,
   toolsets and model come from settings, every run is kept in the ledger, and lane cards go to Review.
-- Use Hermes' **`delegate_task`** for one-shot fan-out where you write the whole brief yourself and the child may
-  use all of your toolsets.
 - Call `teammates_roster` first if you are unsure who exists. It lists each teammate, the host features, this
   conversation's recent runs and open lane cards. An invalid teammate (the roster shows why) refuses to launch;
   tell the operator rather than retrying.
 
+### Role triggers
+
+- Non-trivial staged patch from developer_routine or developer_complex: ask reviewer for a blind review. Pass `changes.diff` contents and acceptance criteria in `context`.
+- Code written directly by the controller: ask reviewer_backup for a cross-family blind review. Pass `source_root` and `read_paths`.
+- Unknown failure or stack trace: have debugger trace it, then use `teammate_assign` with `fork_from_run_id` for a warm handoff to developer_complex.
+- Multi-page public API or docs lookup: dispatch researcher with a public brief only to conserve controller context and quota.
+
+### Controller vs. sub-session split
+
+- Call `teammate_assign`, `teammate_wait`, `teammate_check` and `teammate_request_changes` directly from the
+  main project chat. Never start a separate session to babysit a teammate.
+- Reserve `delegate_task` for noisy local work teammates cannot run: scout the repo to pick `read_paths` and
+  `writable_paths` before dispatch, replay `git apply` in isolation after Review, run builds and test suites,
+  or perform blind verification by executing the code.
+
 ## 2. One-off runs
+
+For an automatic AGY or Codex role, send the full scoped assignment or revision directly. Include the
+board, card, teammate, goal, time limit, acceptance check and role-specific scope. Revisions also need
+feedback. Do not ask the user to approve the run. The client handles permission callbacks according
+to the scope. `preview: true` is a dry run, not a required step. The generic one-off examples below
+are for ordinary roles.
+
+For the supervised roster the card is a claim and handoff target, **not** an automatic prompt.
+Supply `board`, `kanban_task`, `teammate`, `goal`, `time_limit_seconds` and `acceptance_check`.
+Use separate cards for authorized parallel assignments. Never silently retry, change providers or promote edits.
+Size `time_limit_seconds` to the task (180-300s for read-only or routine work, 480-600s for complex multi-file
+edits, 900s ceiling); `teammate_wait` polls in 300s chunks and can be called again while a run is still pending.
+
+- Private AGY revisions can continue across chats on the same `board` and canonical `source_root`.
+  Only the Review card's latest completed run qualifies: it must have succeeded with the same teammate,
+  model, effort and access. Use `fresh_session: true` on `teammate_request_changes` for a clean start.
+  Restate scope: only this turn's staged files are available; earlier context may be remembered.
+- For a warm handoff, pass `fork_from_run_id` to `teammate_assign` on a separate card. The successful private
+  AGY source may be from another chat but must match the board, canonical `source_root` and model. No fallback.
+  Never fork into tester or reviewer (including backups); their revisions also start fresh. Warm runs report `forked`.
+- To inspect a supervised run from another chat, use `teammate_check(run_id, board=...)` with its board.
+  Without `board`, checks stay in this chat. Ordinary runs are always chat-local.
+- AGY and staged Codex writers: supply the absolute project Git root as `source_root`, exact relative `writable_paths`
+  for edits or new files, and optional `read_paths` for existing reference files. Prefer 1-4 files in
+  `writable_paths` per card (each staged file must be under 1 MiB) and split larger changes across cards rather
+  than packing 6+ files into one turn. Omit `edit_plan`
+  for coding; it is a test fixture. No directories, globs, shell or in-place edits. Review names
+  `changes.diff` and `staged/`. Check the patch independently; it is not applied automatically.
+  The staged Codex writer sends all named file contents to the pinned model, without tools.
+  Supply the spec in the goal, acceptance check or read-only files, not in `context`. The
+  entire UTF-8 request must fit in 128 KiB; narrow the paths rather than clipping files.
+- AGY read-only roles: supply `source_root` and explicit `read_paths` to read only those staged
+  copies. Without files, send a self-contained brief. No commands or test execution.
+  Both private AGY modes allow `context` excerpts. Restate scope on every revision.
+- Research: send a public `goal` and `public_brief` without project data, history, context or paths.
+  With `web_research: true` in the roster, public role instructions are included. The researcher chooses
+  its own queries and pages. Only native search is enabled (three starts; overrun stops the job
+  after detection). The host allows three public HTTPS requests including redirects, then sends
+  the pages back in the same session. Verify the returned citations independently. No MCP or
+  automatic fallback. Other web_only roles still analyze supplied text without browsing.
+- Context-only Codex: pass the actual diff and excerpts in `context`, not paths. A reviewer
+  requires `context`. If the roster says **automatic**, call directly without approval fields,
+  just as for AGY. No file, shell, web, history or inherited tools. For a nonautomatic `context
+  only` entry use `preview` with `request_approval`, the desktop /teammate-approve command and
+  the identical proposal with `preview_id`. Never substitute a route for a preview-only role.
 
 1. `teammate_assign(teammate, goal, context?)` starts a run and returns a `run_id` at once. Add
    `wait_seconds` (up to 300) when you need this one result now.
@@ -32,8 +90,10 @@ definition, budgets or permissions yourself.
    commentary separately.
 5. `teammate_message` steers a running teammate; `teammate_stop` cancels a run.
 
-`too_many_live_runs` means this conversation is at its cap (default 4, queued runs included): wait for a run to
-finish instead of retrying.
+Supervised assignments share the profile's live-run cap (default 4) across conversations and routes.
+One worker per board/card. On `too_many_live_runs`, check `holders` and wait rather than retrying.
+Roster headroom is advisory; unknown is not spare capacity. Ordinary runs retain the conversation cap
+(default 4, queued runs included).
 
 ## 3. A chain of Kanban cards
 

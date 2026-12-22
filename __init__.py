@@ -1,4 +1,4 @@
-"""hermes-teammates v1.8.0 registration; state opens only on first use."""
+"""hermes-teammates registration; state opens only on first use."""
 import logging
 import os
 import threading
@@ -7,6 +7,7 @@ from pathlib import Path
 from . import teammates_config, teammates_tools
 from .teammates_host import HermesHost, load_roster_file
 from .teammates_service import TeammatesService
+
 logger = logging.getLogger(__name__)
 REPORT_SKILL = 'teammates-report-problem'
 REPORT_DESCRIPTION = 'Hermes Teammates: report a bug or problem'
@@ -50,6 +51,14 @@ def lane_hint(config):
         return ''
     # Lane settings have no length limit; refer to the configured lane when its name would crowd out the guidance.
     lane = repr(config['lane']) if len(repr(config['lane'])) <= 80 else 'the configured lane (see teammates_roster)'
+    if config.get('supervised'):
+        return (f'Assign cards to {lane}, not roles. Check teammates_roster. '
+                'Call teammate_* directly in main chat; never use babysitter sessions. '
+                'Use delegate_task for noisy local repo scouting or tests. '
+                'AGY/Codex automatic: teammate_assign or teammate_request_changes: teammate, board, '
+                'kanban_task, goal, time_limit_seconds, acceptance_check; revision feedback. '
+                'Use source_root for read_paths or writable_paths. Omit edit_plan. '
+                'Codex readers: text in context. web_only: public_brief. No card text inherited. Verify Review; no auto-apply.')
     return (f'Hermes Teammates: create a sequence with teammate_chain. Otherwise create the card with assignee {lane}, '
             f"never a teammate's name, then call teammate_assign with the card's id as kanban_task. "
             f"A teammate sees the card's title, body and parent cards' results, not the board; pass anything else as context. "
@@ -92,7 +101,11 @@ def register(ctx):
             if service is None:
                 host = HermesHost(ctx)
                 host.token_receipts = token_receipts
-                service = TeammatesService(host, host.store_factory, read_settings)
+                candidate = TeammatesService(host, host.store_factory, read_settings)
+                if config['supervised'] and not host.isolated:
+                    host.bind_runners()
+                    candidate.recover()
+                service = candidate
             return service
     config = teammates_config.parse(read_settings())
     names = [name for name in config['teammates'] if name not in config['invalid_teammates']]
@@ -107,6 +120,9 @@ def register(ctx):
         except Exception as exc:
             return f'hermes-teammates: internal error: {str(exc)[:2000]}'
     ctx.register_command('teammates', handler=command, description='List teammates and lane tasks')
+    if config['supervised'] and callable(getattr(ctx, 'ask_choice', None)):
+        ctx.register_command('teammate-approve', handler=teammates_tools.approval_command(get_service),
+                             description='Confirm a pending attempt in this desktop session', args_hint='<preview_id>')
     register_report_skill(ctx)
     register_workflow_skill(ctx)
     register_lane_hint(ctx, read_settings)
@@ -128,3 +144,6 @@ def register(ctx):
             token_receipts = True
     except Exception:
         logger.debug('teammates token hooks unavailable')
+    if config['supervised'] and not config['config_errors']:
+        # A crashed claim must not wait for a new assignment or the first user tool call.
+        get_service()

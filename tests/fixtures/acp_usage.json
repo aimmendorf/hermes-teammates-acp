@@ -1,0 +1,94 @@
+{
+  "denial": {
+    "initial": {
+      "model": "gemini-4-neon",
+      "thought_level": "high",
+      "mode": "default"
+    },
+    "confirmed": {
+      "model": "gemini-helium",
+      "thought_level": "high",
+      "mode": "default"
+    },
+    "updates": [
+      {
+        "inputTokens": 3436,
+        "outputTokens": 254,
+        "cachedReadTokens": 0,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 199,
+        "totalTokens": 3690
+      },
+      {
+        "inputTokens": 6053,
+        "outputTokens": 474,
+        "cachedReadTokens": 1108,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 348,
+        "totalTokens": 7635
+      }
+    ],
+    "final": {
+      "inputTokens": 6053,
+      "outputTokens": 474,
+      "cachedReadTokens": 1108,
+      "cachedWriteTokens": 0,
+      "thoughtTokens": 348,
+      "totalTokens": 7635
+    }
+  },
+  "scope": {
+    "initial": {
+      "model": "gemini-4-neon",
+      "thought_level": "high",
+      "mode": "default"
+    },
+    "confirmed": {
+      "model": "gemini-helium",
+      "thought_level": "high",
+      "mode": "default"
+    },
+    "updates": [
+      {
+        "inputTokens": 3595,
+        "outputTokens": 385,
+        "cachedReadTokens": 0,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 333,
+        "totalTokens": 3980
+      },
+      {
+        "inputTokens": 6502,
+        "outputTokens": 458,
+        "cachedReadTokens": 1108,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 354,
+        "totalTokens": 8068
+      },
+      {
+        "inputTokens": 8659,
+        "outputTokens": 561,
+        "cachedReadTokens": 3074,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 389,
+        "totalTokens": 12294
+      },
+      {
+        "inputTokens": 10881,
+        "outputTokens": 664,
+        "cachedReadTokens": 5148,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 424,
+        "totalTokens": 16693
+      }
+    ],
+    "final": {
+      "inputTokens": 10881,
+      "outputTokens": 664,
+      "cachedReadTokens": 5148,
+      "cachedWriteTokens": 0,
+      "thoughtTokens": 424,
+      "totalTokens": 16693
+    }
+  }
+}

@@ -156,5 +156,26 @@ def test_pid_permission_denied_counts_alive(plugin, monkeypatch):
     from hermes_teammates.teammates_service import pid_alive
     def denied(*args):
         raise PermissionError()
-    monkeypatch.setattr(os, 'kill', denied)
+    if os.name == 'nt':
+        import psutil
+        monkeypatch.setattr(os, 'kill', lambda *args: pytest.fail('unsafe Windows probe'))
+        monkeypatch.setattr(psutil, 'pid_exists', denied)
+    else:
+        monkeypatch.setattr(os, 'kill', denied)
     assert pid_alive(123)
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows process probe')
+def test_windows_pid_probe_inaccessible_or_missing(plugin, monkeypatch):
+    import psutil
+    from hermes_teammates.teammates_service import pid_alive
+
+    def probe(pid):
+        if pid == 123:
+            raise psutil.AccessDenied(pid)
+        return False
+
+    monkeypatch.setattr(os, 'kill', lambda *args: pytest.fail('unsafe Windows probe'))
+    monkeypatch.setattr(psutil, 'pid_exists', probe)
+    assert pid_alive(123)
+    assert not pid_alive(124)

@@ -5,15 +5,48 @@ import threading
 
 DEFAULTS = {'teammates': {}, 'lane': 'teammates', 'claim_ttl_seconds': 900,
             'max_live_runs': 4, 'followup_context_chars': 8000, 'notify_on_completion': False,
-            'roster_file': '', 'trust_notice_routing': False}
+            'roster_file': '', 'trust_notice_routing': False, 'preview_root': ''}
 ROSTER_FILE = '_roster_file'  # read() -> parse(): the file the roster came from, and any problem reading it
-FIELDS = {'description', 'instructions', 'toolsets', 'model', 'route', 'reasoning_effort'}
+FIELDS = {'description', 'instructions', 'toolsets', 'model', 'route', 'reasoning_effort', 'access'}
+ACCESS = ('read_only', 'web_only', 'scoped_write', 'public_only')
+BIFROST_ROUTES = ('bifrost-local', 'bifrost-free')
+# One admission flag and exactly one supervised handle per route/access pair.
+BIFROST_MODES = {
+    ('bifrost-local', 'read_only'): ('automatic_context', 'teammates.bifrost.review.v1'),
+    ('bifrost-local', 'scoped_write'): ('staged_writer', 'teammates.bifrost.writer.v1'),
+    ('bifrost-free', 'public_only'): ('automatic_public', 'teammates.bifrost.public.v1'),
+}
 NAME = re.compile(r'^[a-z][a-z0-9_-]{0,31}$')
 # Bounded so that one explained teammate always fits the roster's reply budget.
 TOOLSET = re.compile(r'^[!-~]{1,48}$')
 MAX_TOOLSETS, MAX_LABEL = 24, 100
 logger = logging.getLogger(__name__)
 _logged_errors, _log_lock = set(), threading.Lock()
+
+
+def codex_writer_role(role):
+    model = role.get('model')
+    return (role.get('staged_writer') is True and role.get('route') == 'openai-codex'
+            and role.get('access') == 'scoped_write' and isinstance(model, str)
+            and 0 < len(model) <= MAX_LABEL and model.isprintable() and model == model.strip()
+            and not role.get('toolsets') and not role.get('reasoning_effort'))
+
+
+def bifrost_kind(role):
+    route, access = role.get('route'), role.get('access')
+    if not isinstance(route, str) or not isinstance(access, str):
+        return None
+    mode = BIFROST_MODES.get((route, access))
+    if not mode or role.get(mode[0]) is not True or role.get('reasoning_effort') is not None:
+        return None
+    if role.get('toolsets') is not None or 'web_research' in role:
+        return None
+    if any(flag in role and flag != mode[0] for flag, _ in BIFROST_MODES.values()):
+        return None
+    model = role.get('model')
+    if not isinstance(model, str) or not re.fullmatch(r'[a-zA-Z0-9_.:/+@-]{1,100}', model):
+        return None
+    return mode[1]
 
 
 def canonical_lane(value):
@@ -42,6 +75,7 @@ def parse(raw):
         result['trust_notice_routing'] = raw.get('trust_notice_routing', False)
     else:
         errors.append('trust_notice_routing: expected boolean; using default')
+    result['preview_root'] = raw.get('preview_root', '')
     for key in raw.keys() - DEFAULTS.keys():
         errors.append(f'unknown setting: {key}')
     for key, low, high in [('claim_ttl_seconds', 60, 86400), ('max_live_runs', 1, 16),
@@ -62,6 +96,11 @@ def parse(raw):
     if not isinstance(configured, dict):
         errors.append('teammates must be a dict')
         configured = {}
+    # A supervised roster cannot mix in a legacy role that inherits parent permissions.
+    supervised = result['preview_root'] != '' or any(
+        isinstance(row, dict) and ('access' in row or row.get('route') in ('agy-acp', *BIFROST_ROUTES))
+        for row in configured.values())
+    result['supervised'] = supervised
     for name, values in configured.items():
         if not isinstance(name, str) or not NAME.fullmatch(name):
             name = str(name)[:300]
@@ -76,7 +115,8 @@ def parse(raw):
         warnings = []
         teammate = {'description': '', 'instructions': '', 'toolsets': None,
                     'model': None, 'route': None, 'reasoning_effort': None}
-        for key in values.keys() - FIELDS:
+        allowed = FIELDS | {'automatic_context', 'staged_writer', 'web_research', 'automatic_public'} if supervised else FIELDS
+        for key in values.keys() - allowed:
             errors.append(f'{name}: unknown key {key}')
         for key, limit in [('description', 300), ('instructions', 4000)]:
             value = values.get(key, '')
@@ -96,6 +136,54 @@ def parse(raw):
                 errors.append(f'{name}.{key}: longer than {MAX_LABEL} characters')
             else:
                 errors.append(f'{name}.{key}: expected string or None')
+        if supervised:
+            bifrost = teammate['route'] in BIFROST_ROUTES
+            if bifrost:
+                if not bifrost_kind(values) or 'toolsets' in values or 'reasoning_effort' in values:
+                    errors.append(f'{name}: Bifrost requires matching access, model and one explicit opt-in; omit tools and effort')
+                else:
+                    flag, _ = BIFROST_MODES[teammate['route'], values['access']]
+                    teammate[flag] = True
+            elif 'automatic_public' in values or values.get('access') == 'public_only':
+                errors.append(f'{name}: public_only and automatic_public require bifrost-free')
+            if 'web_research' in values:
+                if (values['web_research'] is not True or teammate['route'] != 'agy-acp'
+                        or values.get('access') != 'web_only' or not teammate['instructions'].strip()):
+                    errors.append(f'{name}.web_research: requires public instructions and AGY web_only')
+                else:
+                    teammate['web_research'] = True
+            if not bifrost and 'staged_writer' in values:
+                if not codex_writer_role(values):
+                    errors.append(f'{name}.staged_writer: requires scoped_write on openai-codex with an explicit '
+                                  'model ID and no toolsets or reasoning effort')
+                else:
+                    teammate['staged_writer'] = True
+            if not bifrost and 'automatic_context' in values:
+                auto = values['automatic_context']
+                if (type(auto) is not bool or teammate['route'] != 'openai-codex'
+                        or values.get('access') != 'read_only' or teammate['reasoning_effort']):
+                    errors.append(f'{name}.automatic_context: expected boolean on tool-free Codex read_only')
+                else:
+                    teammate['automatic_context'] = auto
+            if values.get('toolsets') is not None:
+                errors.append(f'{name}: omit toolsets in preview mode; access is explicit')
+            if teammate['route'] not in ('agy-acp', 'openai-codex', *BIFROST_ROUTES):
+                errors.append(f'{name}.route: expected agy-acp, openai-codex, bifrost-local or bifrost-free')
+            if teammate['route'] == 'agy-acp' and values.get('reasoning_effort') not in (
+                    None, 'low', 'medium', 'high', 'xhigh'):
+                errors.append(f'{name}.reasoning_effort: expected low, medium, high or xhigh')
+            model = teammate['model']
+            if not model or not model.isprintable() or model != model.strip():
+                errors.append(f'{name}.model: supply an explicit model ID')
+            if name.endswith('_backup'):
+                primary = configured.get(name.removesuffix('_backup'))
+                if (name.endswith('_backup_backup') or not isinstance(primary, dict)
+                        or primary.get('access') != values.get('access')):
+                    errors.append(f'{name}: backup requires a primary with matching access')
+            if values.get('access') not in ACCESS:
+                errors.append(f'{name}.access: expected one of {ACCESS}')
+            else:
+                teammate['access'] = values['access']
         toolsets = values.get('toolsets')
         if toolsets is None or (isinstance(toolsets, list) and 0 < len(toolsets) <= MAX_TOOLSETS and
                                all(isinstance(t, str) and TOOLSET.fullmatch(t.strip()) for t in toolsets)):

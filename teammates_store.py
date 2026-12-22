@@ -1,7 +1,10 @@
 """Connection-owned SQLite persistence with a single terminal CAS."""
+import json
+import re
 import sqlite3
 import sys
 import threading
+import time
 from uuid import uuid4
 
 INSTANCE_ID = sys.__dict__.setdefault('_hermes_teammates_instance_id', uuid4().hex)
@@ -16,7 +19,10 @@ MIGRATIONS = {'kanban_board': 'TEXT', 'stop_requested_at': 'REAL', 'stop_reason'
               'parent_session_key': 'TEXT', 'notified_at': 'REAL', 'summary_chars': 'INTEGER',
               'summary_clipped': 'INTEGER',
               'role_hash': 'TEXT', 'tokens_input': 'INTEGER', 'tokens_output': 'INTEGER',
-              'tokens_cache_read': 'INTEGER', 'tokens_cache_write': 'INTEGER', 'tokens_reasoning': 'INTEGER'}
+              'tokens_cache_read': 'INTEGER', 'tokens_cache_write': 'INTEGER', 'tokens_reasoning': 'INTEGER',
+              'tokens_total': 'INTEGER', 'usage_source': 'TEXT', 'usage_issue': 'TEXT',
+              'acp_session_id': 'TEXT', 'parent_run_id': 'TEXT', 'session_mode': 'TEXT',
+              'scope_digest': 'TEXT', 'scope_files_json': 'TEXT'}
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS runs (
  run_id TEXT PRIMARY KEY, teammate TEXT NOT NULL, owner_session_id TEXT NOT NULL,
@@ -50,7 +56,7 @@ class Store:
                         if name not in columns:
                             conn.execute(f'ALTER TABLE runs ADD COLUMN {name} {kind}')
                     conn.execute('CREATE INDEX IF NOT EXISTS runs_owner_status ON runs(owner_session_id, status)')
-                    conn.execute("UPDATE meta SET value='5' WHERE key='schema_version'")
+                    conn.execute("UPDATE meta SET value='6' WHERE key='schema_version' AND CAST(value AS INTEGER) < 6")
                 if self.path:
                     _schema_paths.add(self.path)
         self.columns = {r['name'] for r in conn.execute('PRAGMA table_info(runs)')}
@@ -72,6 +78,51 @@ class Store:
         if not values.keys() <= self.columns:
             raise ValueError('unknown run columns')
 
+    def holders(self, board=None, card=None, *, now=None, limit=16):
+        # Do not select goals, handles, claims or results, even for another session.
+        sql = ("SELECT run_id, teammate, coalesce(provider, requested_route) AS provider, "
+               "kanban_board, kanban_task, created_at FROM runs WHERE status='running'")
+        args = ()
+        if card is not None:
+            sql += ' AND kanban_board=? AND kanban_task=?'
+            args = (board, card)
+        now = time.time() if now is None else now
+        holders = []
+        for row in self.conn.execute(sql + ' ORDER BY created_at, run_id LIMIT ?', (*args, limit)):
+            fields = dict(row)
+            started = fields.pop('created_at')
+            for key, value in fields.items():
+                if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', value):
+                    fields[key] = 'unknown'
+            holders.append(dict(fields, elapsed_s=max(0, int(now - started))))
+        return holders
+
+    def reserve_supervised(self, run_id, intent=None, cap=4, *, busy=None, now=None):
+        """Cross-session/process launch mutex, held until the running row is visible.
+
+        A crash during admission leaves this marker for ownership reconciliation, never auto-retry.
+        """
+        with self.conn:
+            self.conn.execute('BEGIN IMMEDIATE')
+            card = self.holders(intent['board'], intent['card'], now=now) if intent else []
+            live = card or self.holders(now=now, limit=cap)
+            if card or len(live) >= cap:
+                if busy is not None:
+                    busy.update(holders=live, message='This card already has a running teammate.' if card else
+                                f'Profile limit of {cap} live runs reached. Wait for a holder to finish.')
+                return False
+            if not self.conn.execute("INSERT OR IGNORE INTO meta VALUES ('supervised_launch', ?)", (run_id,)).rowcount:
+                return False
+            if intent:
+                self.conn.execute("INSERT INTO meta VALUES ('supervised_owner', ?)",
+                                  (json.dumps(dict(intent, run_id=run_id)),))
+            return True
+
+    def release_supervised(self, run_id):
+        with self.conn:
+            if self.conn.execute("DELETE FROM meta WHERE key='supervised_launch' AND value=?", (run_id,)).rowcount:
+                self.conn.execute("DELETE FROM meta WHERE key='supervised_owner'")
+
     def admit(self, row, cap):
         """Cross-process admission: count and insert share one SQLite write transaction."""
         self._validate(row)
@@ -89,8 +140,33 @@ class Store:
                                 (run_id, owner_session_id)).fetchone()
         return dict(row) if row else None
 
+    def get_for_board(self, run_id, board):
+        row = self.conn.execute('SELECT * FROM runs WHERE run_id=? AND kanban_board=?',
+                                (run_id, board)).fetchone()
+        if row is None:
+            return None
+        try:
+            claim = json.loads(row['kanban_claim'])
+        except (TypeError, ValueError, RecursionError):
+            return None
+        if isinstance(claim, dict) and claim.get('supervised') is True:
+            return dict(row)
+        return None
+
     def running(self):
         return [dict(row) for row in self.conn.execute("SELECT * FROM runs WHERE status='running'")]
+
+    def session_source(self, board, task, fork_id=None):
+        # Project only continuity metadata. Never load prompts, summaries or handles.
+        projection = ("SELECT run_id, teammate, provider, model, requested_effort, status, "
+                      "acp_session_id, scope_digest, scope_files_json FROM runs ")
+        if fork_id is not None:
+            row = self.conn.execute(projection + 'WHERE run_id=? AND kanban_board=?', (fork_id, board)).fetchone()
+        else:
+            # Never reach past a newer failed or cancelled revision, even across chats.
+            row = self.conn.execute(projection + 'WHERE kanban_board=? AND kanban_task=? AND completed_at IS NOT NULL '
+                                    'ORDER BY completed_at DESC, rowid DESC LIMIT 1', (board, task)).fetchone()
+        return dict(row) if row else None
 
     def latest_for_task(self, owner_session_id, task_id, board=None):
         row = self.conn.execute(

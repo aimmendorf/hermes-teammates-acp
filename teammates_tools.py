@@ -1,15 +1,38 @@
 """Model-facing schemas and total JSON handlers."""
 import json
 
+from .route_policy import preview_assignment
 from .teammates_host import current_session_id
 from .teammates_service import RELAY_INSTRUCTION, error
+
 
 def _p(kind, description, **extra):
     return dict(type=kind, description=description, **extra)
 
 
 _RUN_ID = _p('string', 'The run_id returned by teammate_assign.')
-_BOARD = _p('string', 'Optional existing Kanban board; omit for the current board.', minLength=1, maxLength=64)
+_BOARD = _p('string', 'Optional existing Kanban board.', minLength=1, maxLength=64)
+
+_WRITABLE = _p('array', 'Exact relative file names under source_root for staged edits or named new files. No directories or wildcards.',
+               items={'type': 'string', 'maxLength': 512}, uniqueItems=True, maxItems=64)
+
+_CONSENT = {
+    'source_root': _p('string', 'Absolute project Git root outside Hermes data for this staged assignment.', minLength=1),
+    'read_paths': _p('array', 'Existing read-only inputs for AGY, bifrost-local or staged Codex, relative to source_root; separate from writable_paths.',
+                     items={'type': 'string', 'maxLength': 512}, uniqueItems=True, minItems=1, maxItems=64),
+    'edit_plan': _p('array', 'Optional AGY test fixture only. Omit for autonomous coding. No read_paths or new files with a fixture.',
+        minItems=1, maxItems=64, items={'type': 'object', 'additionalProperties': False,
+            'required': ['path', 'target', 'replacement', 'expect'], 'properties': {
+                'path': {'type': 'string', 'minLength': 1, 'maxLength': 512},
+                'target': {'type': 'string', 'minLength': 1}, 'replacement': {'type': 'string'},
+                'expect': {'type': 'string', 'enum': ['edit', 'refuse']}}}),
+    'public_brief': _p('string', 'public_only/web_only: public goal and explicit brief; research adds public role instructions, native search and guarded HTTPS reads.',
+                       minLength=1, maxLength=4000),
+    'request_approval': _p('boolean', 'Optional with preview=true: prepare one attempt without dispatch. Omit for automatic roles.'),
+    'preview_id': _p('string', 'Repeat the exact prepared proposal. Policy references need no confirmation.'),
+    'time_limit_seconds': _p('integer', 'Explicit attempt time limit in seconds.', minimum=1),
+    'acceptance_check': _p('string', 'How to check this attempt.', minLength=1, maxLength=4000),
+}
 
 SPECS = {
     'teammates_roster': (
@@ -30,11 +53,16 @@ SPECS = {
     'teammate_assign': (
         'Start a named teammate (a Hermes subagent with operator-set instructions and toolsets) on a goal. Returns a '
         'run_id at once; the teammate works in the background. Get the result with teammate_check or teammate_wait. '
-        'Pass wait_seconds to get the result in the same call.',
+        'Pass wait_seconds to get the result in the same call. For automatic roles send board, kanban_task, goal, '
+        'time_limit_seconds, acceptance_check and scope directly, without preview or approval fields.',
         {'board': _BOARD, 'teammate': _p('string', 'Teammate name, from teammates_roster.'),
+         **_CONSENT,
+         'fork_from_run_id': _p('string', 'Fork a successful private AGY run on the same board, model and repository, even across chats. Not for tester or reviewer roles.', minLength=1),
+         'preview': _p('boolean', 'Preview a supervised assignment. No card lookup unless requesting approval.'),
+         'writable_paths': _WRITABLE,
          'goal': _p('string', 'The complete task. The teammate does not see this conversation, so include what it needs. '
-                         'Required, except with kanban_task: then it may be omitted and the card title is used.'),
-         'context': _p('string', 'Optional extra facts, file paths or constraints.'),
+                         'Required on supervised routes. Ordinary roles can use the kanban_task title instead.'),
+         'context': _p('string', 'Private AGY/local excerpts or tool-free Codex text (not paths). Required for Codex reviewer.'),
          'source_run_ids': _p('array', 'Optional: run_ids of finished runs in this conversation, from any teammate, '
                                       'whose results this teammate should get verbatim (for example the scout\'s '
                                       'research for the writer). Use instead of pasting results into context.',
@@ -56,8 +84,15 @@ SPECS = {
         'Send a Kanban teammates-lane card that is in Review back for changes. Reopens it with your feedback as a '
         'card comment and starts a teammate on it again (by default the one that worked it last), with the feedback '
         'and its previous result as context. Use this, not kanban_request_changes, for lane cards. '
-        'The card returns to Review when the run ends.',
+        'The card returns to Review when the run ends. For automatic roles send teammate, board, kanban_task, '
+        'goal, feedback, time_limit_seconds, acceptance_check and scope directly, without preview or approval fields.',
         {'board': _BOARD, 'kanban_task': _p('string', 'Id of a teammates-lane card that is in Review (for example t_1234abcd).', minLength=1),
+         'writable_paths': _WRITABLE,
+         **_CONSENT,
+         'fresh_session': _p('boolean', 'Force session/new instead of forking an eligible private AGY revision.'),
+         'preview': _p('boolean', 'Use with request_approval to preview a supervised revision.'),
+         'goal': _p('string', 'Explicit, self-contained supervised revision brief.'),
+         'context': _p('string', 'Private AGY/local or context-only Codex revision: diff and excerpts, not paths.'),
          'feedback': _p('string', 'What to change, at most 4000 characters.', minLength=1, maxLength=4000),
          'teammate': _p('string', 'Teammate name; defaults to the one that worked this card last.'),
          'wait_seconds': _p('number', 'Seconds to wait for the new run, 0-300 (0 = return at once).',
@@ -77,8 +112,10 @@ SPECS = {
         "Get a teammate run's status and, once finished, its result. wait_seconds waits up to 60 s for it to finish "
         "first; if it is still running, call again later. Includes summary_clipped, summary_chars, role_hash and "
         "tokens_input/output/cache_read/cache_write/reasoning receipts (null when unknown). Use teammate_wait for several runs. "
-        "If summary_clipped is true, page the complete result with offset (8,000 characters per page).",
-        {'run_id': _RUN_ID, 'wait_seconds': _p('integer', 'Seconds to wait for completion, 0-60.', minimum=0, maximum=60),
+        "If summary_clipped is true, page the complete result with offset (8,000 characters per page). "
+        "Pass board to inspect a supervised run on that Kanban board across chats. Otherwise checks are chat-local.",
+        {'run_id': _RUN_ID, 'board': _BOARD,
+         'wait_seconds': _p('integer', 'Seconds to wait for completion, 0-60.', minimum=0, maximum=60),
          'offset': _p('integer', 'Character offset into the retained result.', minimum=0)},
         ['run_id']),
     'teammate_wait': (
@@ -136,15 +173,38 @@ def schema(name, names=()):
             'parameters': {'type': 'object', 'properties': properties, 'required': required}}
 
 
+def approval_command(get_service):
+    """Only Hermes' synchronous command dispatcher can bind the viewer choice."""
+    def command(raw_args='', *, session_id=None, session_key=None, platform=None, **kwargs):
+        try:
+            value = get_service().consent.confirm(raw_args.strip(), session_id, session_key, platform)
+        except Exception:
+            value = error('not_approved', 'Confirmation unavailable or proposal no longer valid.')
+        return json.dumps(value)
+    return command
+
+
 def handler(name, get_service):
     def h(args: dict, **kwargs) -> str:
         try:
             service, session_id = get_service(), current_session_id(kwargs)
             board = {'board': args['board']} if args.get('board') is not None else {}
-            if name == 'teammates_roster':
+            scope = {'source_root', 'read_paths'}
+            if (args.keys() & {'fork_from_run_id', 'fresh_session'} or args.keys() & (_CONSENT.keys() - scope)
+                    or (args.keys() & scope and not (name == 'teammate_assign' and args.get('preview') is True))):
+                value = service.consent.request(name, session_id, args)
+            elif name != 'teammate_assign' and 'preview' in args:
+                value = error('invalid_preview', 'Only teammate_assign supports preview.')
+            elif name == 'teammates_roster':
                 value = service.roster(session_id, args.get('include_runs', True), args.get('teammate'),
                                        **{key: args[key] for key in ('status', 'search', 'since', 'limit', 'offset')
                                           if args.get(key) is not None}, **board)
+            elif name == 'teammate_assign' and type(args.get('preview', False)) is not bool:
+                value = error('invalid_preview', 'preview must be a boolean')
+            elif name == 'teammate_assign' and args.get('preview') is True:
+                value = preview_assignment(service, args)
+            elif 'writable_paths' in args:
+                value = error('preview_only', 'For writable_paths, supply a complete scoped writer assignment or use teammate_assign with preview=true for a dry run.')
             elif name == 'teammate_assign':
                 value = service.assign(session_id, args.get('teammate'), args.get('goal'),
                                        context=args.get('context'), follow_up=args.get('follow_up', False),
@@ -158,7 +218,7 @@ def handler(name, get_service):
                 value = service.chain(session_id, args.get('steps'), start=args.get('start'),
                                       wait_seconds=args.get('wait_seconds'), parent_agent=kwargs.get('parent_agent'), **board)
             elif name == 'teammate_check':
-                value = service.check(session_id, args.get('run_id'), args.get('wait_seconds', 0),
+                value = service.check(session_id, args.get('run_id'), args.get('wait_seconds', 0), **board,
                                       **({'offset': args['offset']} if args.get('offset') is not None else {}))
             elif name == 'teammate_wait':
                 value = service.wait(session_id, args.get('run_ids'), args.get('mode', 'any'),
@@ -174,6 +234,22 @@ def handler(name, get_service):
     return h
 
 
+def _quota_text(info):
+    if not isinstance(info, dict):
+        return 'unknown'
+    parts = [f"{window} {info[window]['effective_pct']:.4g}%" for window in ('5h', 'weekly') if window in info]
+    if 'gateway' in info:
+        parts.append('gateway ' + info['gateway'])
+    if 'llama_swap' in info:
+        swap = info['llama_swap']
+        lock = 'paused' if swap['paused'] else 'unpaused'
+        parts.append(f"llama_swap {swap['status']} ({lock})")
+    if 'free-cloud' in info:
+        cap = info['free-cloud']
+        parts.append(f"free-cloud cap {cap['request_max_limit']}/{cap['request_reset_duration']}")
+    return ', '.join(parts) or 'unknown'
+
+
 def render_roster(value):
     """Plain-text roster for the /teammates slash command."""
     if not value.get('ok'):
@@ -181,6 +257,12 @@ def render_roster(value):
     lines, teammates = [], value.get('teammates') or []
     if value.get('roster_file'):
         lines.append(f"Roster file: {value['roster_file']}")
+    status = value.get('provider_status')
+    if isinstance(status, dict):
+        lines.append(f"Provider headroom ({status['age_seconds']}s ago): {_quota_text(status)}")
+        lines.extend(f"  {key}: {_quota_text(info)}" for key, info in status['paid'].items())
+    elif status:
+        lines.append('Provider headroom: unknown')
     if teammates:
         lines.append(f'Teammates ({len(teammates)}):')
     elif value.get('roster_file'):
@@ -191,6 +273,13 @@ def render_roster(value):
                      'plugins.entries.hermes-teammates.settings.teammates in config.yaml.')
     for teammate in teammates:
         toolsets = ', '.join(teammate.get('toolsets') or []) or 'inherits parent'
+        if 'access' in teammate:
+            mode = teammate.get('admission', 'preview only')
+            toolsets = f"{mode}: {teammate['access']} / {teammate['route']} / {teammate['model']}"
+            if teammate.get('reasoning_effort'):
+                toolsets += f" / {teammate['reasoning_effort']}"
+        if 'quota' in teammate:
+            toolsets += ' · ' + _quota_text(teammate['quota'])
         stats, suffix = teammate.get('stats'), ''
         if stats:
             suffix = f" · {stats['runs']} runs: {stats['succeeded']} ok, {stats['failed']} failed"

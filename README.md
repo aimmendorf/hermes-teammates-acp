@@ -1,4 +1,55 @@
-# Hermes Teammates
+# Hermes Teammates ACP
+
+[![CI](https://github.com/aimmendorf/hermes-teammates-acp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aimmendorf/hermes-teammates-acp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/github/license/aimmendorf/hermes-teammates-acp?branch=main)](LICENSE)
+
+A standalone MIT fork of Electric Sheep’s [100yenadmin/hermes-teammates](https://github.com/100yenadmin/hermes-teammates).
+Assign a Kanban card, stage only the files a worker needs, and get a **Review** handoff with a durable diff and staged files for writes. The plugin never applies the patch to your checkout.
+
+- **AGY ACP — Windows x64 only.** Supervised workers run without approval popups. `EditGuard` checks file operations against the staged scope. Deterministic `staged_outlines` help workers jump to declarations in large files. Revisions can resume a session; `session/fork` cannot pass an author’s history to a reviewer or tester, including backups.
+- **OpenAI Codex — cross-platform.** Tool-free blind reviewers work from supplied text. A staged writer proposes structured edits that the plugin verifies. Use an explicit model ID available to your account; the response must match it exactly.
+- **Optional:** [Bifrost routes and advisory quota snapshots](docs/bifrost-routes.md). Neither is required for AGY or Codex.
+
+## Install
+
+Use a profile with in-process plugins. This fork keeps the upstream plugin ID `hermes-teammates`; do not enable both copies in one profile. Back up an existing roster before switching.
+
+```bash
+# Run in the Python environment that runs Hermes.
+uv pip install agent-client-protocol pyyaml
+hermes plugins install aimmendorf/hermes-teammates-acp --enable
+```
+
+### Supervised quick start
+
+1. **For AGY only**, use 64-bit Windows and a 64-bit Python interpreter. Install the WinGet package `Google.AntigravityCLI` (version **1.6.1 or newer**) with `winget install --id Google.AntigravityCLI --exact`. Sign in to AGY and merge these settings into `~/.gemini/antigravity-cli/settings.json` without duplicating keys or granting ambient permissions:
+
+   ```json
+   {
+     "useG1Credits": false,
+     "toolPermission": "request-review",
+     "allowNonWorkspaceAccess": false
+   }
+   ```
+
+2. Copy [teammates.preview.yaml](teammates.preview.yaml) to `teammates.yaml` in the active Hermes profile. Remove unsupported roles, choose models you can access and review each automatic opt-in. For Codex only, keep the `openai-codex` entries and configure that provider in Hermes. Provider usage can count against your quota.
+3. Merge this into the profile’s `config.yaml` under the existing `plugins` key, keeping the enabled list:
+
+   ```yaml
+   plugins:
+     entries:
+       hermes-teammates:
+         settings:
+           roster_file: teammates.yaml
+   ```
+
+4. Enable the Kanban toolset, reload the plugin and open a fresh chat. Check `/teammates` before assigning a card to the `teammates` lane. Start with a disposable repository, provide exact paths, and verify the returned diff and tests independently before applying anything.
+
+See [Supervised production](docs/supervised-production.md) for access boundaries and [the workflow guide](skills/teammates-workflow/SKILL.md) for assignments and revisions.
+
+## Original Hermes Teammates guide
+
+The upstream demo and examples below describe ordinary subagents. Use a **separate roster** for that mode; do not mix the demo’s toolsets with supervised roles.
 
 ![Hermes Teammates](docs/media/banner.png)
 
@@ -7,22 +58,6 @@
 ▶ **[Watch the 86-second demo](https://x.com/ElectricSheepIO/status/2119799763600306451)**
 
 https://github.com/user-attachments/assets/ee5f610f-32f7-47ab-aa53-31094c485cb1
-
-[![Latest release](https://img.shields.io/github/v/release/100yenadmin/hermes-teammates?label=release)](https://github.com/100yenadmin/hermes-teammates/releases/latest)
-[![License: MIT](https://img.shields.io/github/license/100yenadmin/hermes-teammates)](LICENSE)
-[![Hermes 0.21.4 or newer](https://img.shields.io/badge/Hermes-%E2%89%A5%200.21.4-blue)](#compatibility)
-[![CI](https://github.com/100yenadmin/hermes-teammates/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/100yenadmin/hermes-teammates/actions/workflows/ci.yml)
-
-## Install
-
-```bash
-hermes plugins install 100yenadmin/hermes-teammates --enable
-```
-
-It needs [Hermes Agent](https://github.com/NousResearch/hermes-agent) 0.21.4 or newer (tested on 0.23.0), with
-plugins running in process, which is the default. There are no extra packages and no API keys to add: teammates use
-your agent's own provider and credentials. Add a roster, then restart the gateway (or the CLI session) so the tools
-register, and start a new chat.
 
 ## Try it
 
@@ -510,7 +545,7 @@ Runs already read with check/wait get no notice. The roster shows `push completi
 
 ## Compatibility
 
-- Requires Hermes **0.21.4 or newer**. CI runs against a pinned upstream commit and against `main`.
+- The manifest requires Hermes **0.21.4 or newer**. Fork CI targets Hermes `v1.0.8` on Windows and Ubuntu. AGY transport requires Windows x64.
 - Runs with `plugins.isolation: in_process` (the default). Under `plugins.isolation: host`, every tool except the
   roster answers `unsupported_isolation`. Hermes builds with NousResearch/hermes-agent#137167 can carry launches across
   the plugin-host boundary. But calls made after a tool returns (run monitors) cannot yet resolve their parent
@@ -622,8 +657,8 @@ Full reports, method and per-run data: [`bench/results/slice1/REPORT.md`](bench/
 ## How to test
 
 ```bash
-hermes plugins validate --install-deps ./hermes-teammates
-cd hermes-teammates && python -m pytest -q   # inside a Hermes venv
+hermes plugins validate --install-deps ./hermes-teammates-acp
+# See AGENTS.md for the pinned offline product suite.
 ```
 
 Manual walkthrough (5 minutes):
@@ -663,11 +698,11 @@ Inspect an existing run with `teammate_check` (`wait_seconds: 0`) for status, `s
 For recent agent-log excerpts, use `hermes logs -n 300 | grep -i teammate`; remove secrets and private text before sharing.
 Inspect existing runs first; ask before starting a new run or follow-up, because model calls cost money.
 Or ask your Hermes agent to report a problem with Hermes Teammates (the bundled `teammates-report-problem` skill); it drafts the report and files nothing until you approve the draft. On Hermes versions that do not list plugin skills in the system prompt, name it: "load the skill `hermes-teammates:teammates-report-problem`".
-Use the [bug report form](https://github.com/100yenadmin/hermes-teammates/issues/new?template=bug_report.yml) for reproducible problems.
-Report toolset escapes, cross-profile access or leaked credentials through a [private advisory](https://github.com/100yenadmin/hermes-teammates/security/advisories/new).
+Use the [bug report form](https://github.com/aimmendorf/hermes-teammates-acp/issues/new?template=bug_report.yml) for reproducible problems.
+Report toolset escapes, cross-profile access or leaked credentials through a [private advisory](https://github.com/aimmendorf/hermes-teammates-acp/security/advisories/new).
 
 ## Releases and license
 
-- [Releases](https://github.com/100yenadmin/hermes-teammates/releases) and the [CHANGELOG](CHANGELOG.md)
+- [Releases](https://github.com/aimmendorf/hermes-teammates-acp/releases) and the [CHANGELOG](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md) and the [security policy](SECURITY.md)
-- [MIT license](LICENSE). Maintained by [@100yenadmin](https://github.com/100yenadmin) (Electric Sheep).
+- [MIT license](LICENSE). Fork maintained by [@aimmendorf](https://github.com/aimmendorf); original plugin by Electric Sheep.

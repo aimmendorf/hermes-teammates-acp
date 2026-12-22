@@ -1,5 +1,6 @@
 """Package loading and isolated pinned-Hermes fixtures."""
 import importlib.util
+import json
 import os
 import sys
 from pathlib import Path
@@ -17,8 +18,28 @@ if os.environ.get('HERMES_SOURCE'):
 @pytest.fixture(autouse=True)
 def hermes_home(monkeypatch, tmp_path):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path / 'hermes'))
+    monkeypatch.setenv('PROVIDER_ROUTER_LATEST_SNAPSHOT', str(tmp_path / 'no-snapshot'))
+    # HERMES_HOME beneath the system profile still shares its board. Pin Kanban independently.
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path / 'hermes'))
+    for key in ('HERMES_KANBAN_WORKSPACES_ROOT', 'HERMES_KANBAN_ATTACHMENTS_ROOT'):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.delenv('HERMES_KANBAN_DB', raising=False)
     monkeypatch.delenv('HERMES_KANBAN_BOARD', raising=False)
+
+
+@pytest.fixture
+def no_agy_boot(monkeypatch, desk):
+    if sys.platform == 'win32':
+        from unittest.mock import Mock
+
+        from hermes_teammates import win_job
+
+        forbidden = Mock(side_effect=AssertionError('non-AGY route acquired AGY boot mutex'))
+        monkeypatch.setattr(win_job, 'startup_mutex', forbidden)
+        yield
+        forbidden.assert_not_called()
+    else:
+        yield
 
 
 def load_plugin():
@@ -108,6 +129,51 @@ def rig(plugin, tmp_path):
 
 
 @pytest.fixture
+def desk(rig):
+    from hermes_cli.plugins_context import PluginContext
+    from hermes_teammates import teammates_tools as tools
+    rig.raw['teammates'] = {'worker': dict(route='openai-codex', model='example',
+                                         access='read_only', instructions='Inspect carefully.')}
+    rig.host.completion_target = lambda: ('key', False)
+    rig.host.features = lambda: dict(route='provider', reasoning_effort=False)
+    rig.host.ctx.ask_choice = object.__new__(PluginContext).ask_choice
+    rig.host.kanban.create_board('check-board')
+    with rig.host.connection(board='check-board') as conn:
+        card = rig.host.kanban.create_task(conn, title='Private title', body='PRIVATE', assignee='teammates')
+    args = dict(teammate='worker', goal='Inspect the input.', kanban_task=card, board='check-board',
+                time_limit_seconds=60, acceptance_check='Identify any omissions.')
+    plans, prompts = [], []
+
+    def runner(plan, run_id):
+        plans.append(plan)
+        return rig.lifecycle.launch(SimpleNamespace(correlation_id=run_id, **plan))
+
+    def call(name='teammate_assign', owner='owner', **params):
+        return json.loads(tools.handler(name, lambda: rig.service)({**args, **params}, session_id=owner))
+
+    def stage(**params):
+        return call(preview=True, request_approval=True, **params)
+
+    def choose(ref, answer=1, **overrides):
+        from hermes_cli.plugin_choices import bind_asker
+        from hermes_cli.plugin_command_dispatch import invoke_plugin_command
+        def answerer(question, labels):
+            prompts.append(question)
+            return labels[answer] if isinstance(answer, int) else answer
+        context = dict(session_id='owner', session_key='key', platform='local')
+        with bind_asker(answerer):
+            cmd = tools.approval_command(lambda: rig.service)
+            return json.loads(invoke_plugin_command(cmd, ref, **{**context, **overrides}))
+
+    def snapshot():
+        with rig.host.connection(board='check-board') as conn:
+            return {table: [tuple(row) for row in conn.execute('SELECT * FROM ' + table)]
+                    for table in ('tasks', 'task_runs', 'task_comments', 'task_events')}
+
+    return SimpleNamespace(**locals())
+
+
+@pytest.fixture
 def selected_tree(monkeypatch):
     import subprocess
     from bench.drivers import hermes_cell
@@ -123,3 +189,13 @@ def selected_tree(monkeypatch):
     monkeypatch.setattr(hermes, 'HERMES_SHA', sha)
     monkeypatch.setattr(hermes_cell, 'HERMES', tree)
     return tree
+
+@pytest.fixture
+def project_repo():
+    def init(root):
+        git = root / '.git'
+        (git / 'objects').mkdir(parents=True)
+        (git / 'refs' / 'heads').mkdir(parents=True)
+        (git / 'HEAD').write_bytes(b'ref: refs/heads/main\n')
+        return str(root)
+    return init

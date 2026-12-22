@@ -43,6 +43,16 @@ def test_no_hint_under_isolation_or_when_settings_fail(plugin, monkeypatch):
     assert sections['hermes-teammates.kanban-lane']({'session_id': 's'}) == ''
 
 
+def test_supervised_controller_guidance_fits_lane_budget(plugin):
+    for size in (78, 80):  # 78 plus quotes fills the lane allowance; 80 uses the fallback.
+        hint = plugin.lane_hint(dict(supervised=True, lane='x' * size,
+                                     teammates={'worker': {}}, invalid_teammates={}))
+        assert len(hint) <= plugin.LANE_HINT_MAX_CHARS == 600
+        for phrase in ('main chat', 'teammate_*', 'directly', 'babysitter', 'delegate_task',
+                       'scouting', 'tests', 'time_limit_seconds', 'read_paths', 'Omit edit_plan'):
+            assert phrase in hint
+
+
 def test_hosts_without_prompt_sections_still_load(plugin):
     plugin.register(_ctx({}))                           # no register_system_prompt_section
     def refuse(*args, **kwargs):

@@ -1,0 +1,39 @@
+{
+  "agent": "Antigravity ACP Server 1.6.1",
+  "initial": {
+    "model": "gemini-4-neon",
+    "thought_level": "high",
+    "mode": "default"
+  },
+  "confirmed": {
+    "model": "gemini-helium",
+    "thought_level": "high",
+    "mode": "default"
+  },
+  "brief": {
+    "goal": "Identify the one failing check in this synthetic test log: PASS test_parse; FAIL test_page_limit expected=25 actual=26; PASS test_empty.",
+    "instructions": "Reply using the supplied text only. No tools, commands, web, files, delegation or retries.",
+    "feedback": "",
+    "acceptance_check": "Return exactly one plain line in the form: NAME expected=N actual=M. Replace NAME, N and M. No final punctuation."
+  },
+  "answer": "test_page_limit expected=25 actual=26",
+  "updates": [
+    {
+      "inputTokens": 528,
+      "outputTokens": 154,
+      "cachedReadTokens": 0,
+      "cachedWriteTokens": 0,
+      "thoughtTokens": 140,
+      "totalTokens": 682
+    }
+  ],
+  "final": {
+    "inputTokens": 528,
+    "outputTokens": 154,
+    "cachedReadTokens": 0,
+    "cachedWriteTokens": 0,
+    "thoughtTokens": 140,
+    "totalTokens": 682
+  },
+  "stop": "end_turn"
+}

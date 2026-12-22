@@ -53,6 +53,10 @@ def current_session_id(kwargs):
 class HermesHost:
     def __init__(self, ctx):
         self.ctx = ctx
+        self.bifrost = {}
+        self.reviewer = None
+        self.writer = None
+        self.acp = None  # Transport is never discovered from a tool argument or the roster.
         self.token_receipts = False
         self.isolated = os.environ.get('HERMES_PLUGIN_HOST_PROCESS', '').strip().lower() not in ('', '0', 'false')
         try:
@@ -190,8 +194,36 @@ class HermesHost:
             return dict(status='unsupported', reason='no session key')
         return dict(status='on', reason='CLI queue' if cli else 'gateway injection requires operator consent')
 
+    def bind_runners(self):
+        if self.isolated:
+            return
+        from .acp_lifecycle import AcpLifecycle
+        from .bifrost_runner import runners
+        from .codex_writer import CodexStagedWriter
+        from .context_review import ContextReview
+        from .win_transport import discover
+        transport = discover()
+        self.acp = AcpLifecycle(transport=transport) if transport else None
+        self.reviewer = ContextReview()
+        self.writer = CodexStagedWriter()
+        self.bifrost = runners()
+
+    def service_for(self, handle):
+        from .acp_lifecycle import AcpHandle
+        if isinstance(handle, AcpHandle):
+            runner = {'teammates.review.v1': self.reviewer, 'teammates.writer.v1': self.writer,
+                      'teammates.acp.v1': self.acp, **self.bifrost}.get(handle.kind)
+            if runner is None or runner.kind != handle.kind or runner.provider != handle.provider:
+                raise RuntimeError('No matching supervised lifecycle attached')
+            return runner
+        return self.service
+
     @staticmethod
     def handle_from_dict(value):
+        from .acp_lifecycle import SUPERVISED
+        if value.get('kind') in SUPERVISED:
+            from .acp_lifecycle import AcpHandle
+            return AcpHandle(**value)
         from agent.subagent_lifecycle import SubagentHandle
         return SubagentHandle.from_dict(value)
 
