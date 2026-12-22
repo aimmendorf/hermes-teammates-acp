@@ -1,5 +1,5 @@
 name: hermes-teammates
-version: 1.8.0-acp.1
+version: 1.8.0-acp.2
 description: "Supervised Hermes teammates with staged Review artifacts, AGY ACP workers on Windows x64, tool-free Codex routes and optional Bifrost routing."
 author: "Alex Immendorf (fork of Electric Sheep's hermes-teammates)"
 kind: standalone
