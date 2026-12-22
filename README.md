@@ -16,7 +16,7 @@ Use a profile with in-process plugins. This fork keeps the upstream plugin ID `h
 
 ```bash
 # Run in the Python environment that runs Hermes.
-uv pip install agent-client-protocol pyyaml
+uv pip install "agent-client-protocol>=0.9.0,<1.0.0" pyyaml
 hermes plugins install aimmendorf/hermes-teammates-acp --enable
 ```
 
