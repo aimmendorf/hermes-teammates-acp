@@ -44,8 +44,9 @@ are for ordinary roles.
 For the supervised roster the card is a claim and handoff target, **not** an automatic prompt.
 Supply `board`, `kanban_task`, `teammate`, `goal`, `time_limit_seconds` and `acceptance_check`.
 Use separate cards for authorized parallel assignments. Never silently retry, change providers or promote edits.
-Size `time_limit_seconds` to the task (180-300s for read-only or routine work, 480-600s for complex multi-file
-edits, 900s ceiling); `teammate_wait` polls in 300s chunks and can be called again while a run is still pending.
+Set `time_limit_seconds` to 180-300s for read-only work or small routine edits (1–3 files). For large edits
+(4+ writable files or ~8,000+ staged lines), allow 480-600s for either developer_routine or developer_complex.
+The ceiling is 900s. Repeat `teammate_wait` in 300s chunks while the run is pending.
 
 - Private AGY revisions can continue across chats on the same `board` and canonical `source_root`.
   Only the Review card's latest completed run qualifies: it must have succeeded with the same teammate,
@@ -53,6 +54,7 @@ edits, 900s ceiling); `teammate_wait` polls in 300s chunks and can be called aga
   Restate scope: only this turn's staged files are available; earlier context may be remembered.
 - For a warm handoff, pass `fork_from_run_id` to `teammate_assign` on a separate card. The successful private
   AGY source may be from another chat but must match the board, canonical `source_root` and model. No fallback.
+  Reasoning effort may differ: debugger or architect at high can fork into developer_complex at medium.
   Never fork into tester or reviewer (including backups); their revisions also start fresh. Warm runs report `forked`.
 - To inspect a supervised run from another chat, use `teammate_check(run_id, board=...)` with its board.
   Without `board`, checks stay in this chat. Ordinary runs are always chat-local.

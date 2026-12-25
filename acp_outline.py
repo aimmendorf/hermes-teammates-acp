@@ -8,8 +8,10 @@ _DECL = re.compile(
     r'(?:(?:public|private|protected|internal|static|abstract|final|open|sealed|data|partial|'
     r'override|suspend|inline|async|default|declare|readonly|companion|pub(?:\([^)]*\))?)\s+)*'
     r'(?:class|object|interface|enum|fun|def|function|export|type|struct|impl|trait|func|fn|record)\b'
-    r'|(?:public|private|protected|internal)\s+[\w<>,.?\[\] ]+\s+\w+\s*\('
+    r'(?=\s*[^\s:=?])'  # Require more than a keyword, property separator or assignment.
+    r'|(?:public|private|protected|internal)\s+(?:[\w<>,.?\[\]]+\s+)+\w+\s*\('
 )
+_JS_TEST = re.compile(r"""(?:test|describe|it)(?:\.(?:only|skip|todo|concurrent|each))?\s*\(\s*['"`]""")
 _HEADING = re.compile(r'#{1,3}\s+\S')
 _BUDGET = 16_384
 _NOTE = ('Use staged_outlines and staged_line_counts to read targeted StartLine/EndLine ranges via '
@@ -17,14 +19,17 @@ _NOTE = ('Use staged_outlines and staged_line_counts to read targeted StartLine/
 
 
 def _outline(name, lines):
-    match = _HEADING.match if name.lower().endswith(('.md', '.markdown', '.mdx')) else _DECL.match
+    name = name.lower()
+    match = _HEADING.match if name.endswith(('.md', '.markdown', '.mdx')) else _DECL.match
+    js = name.endswith(('.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts'))
     entries = []
     truncated = False
     for number, raw in enumerate(lines, 1):
         text = raw.decode('utf-8-sig' if number == 1 else 'utf-8').strip()
         if not text:
             continue
-        if not match(text[:256]):
+        prefix = text[:256]
+        if not (match(prefix) or (js and _JS_TEST.match(prefix))):
             continue
         if len(entries) == 120:
             truncated = True

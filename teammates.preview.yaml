@@ -54,6 +54,7 @@ teammates:
       that satisfies the acceptance check. Edit only writable_paths and create only explicitly
       named new files. Preserve unrelated changes. Report changed paths, risks and checks for
       the controller to run. Do not claim execution or changes to the original checkout.
+      Once writable_paths satisfy the acceptance check, stop and report concisely without extra re-read or self-audit loops.
   developer_routine_backup:
     route: agy-acp
     model: gemini-4-neon

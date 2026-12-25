@@ -30,6 +30,29 @@ def test_threshold_and_locations(name, decl):
     assert hints['outline_note'] == 'Use staged_outlines and staged_line_counts to read targeted StartLine/EndLine ranges via read_file instead of paging sequentially.'
 
 
+def test_schema_keys_and_assignments_do_not_crowd_out_declarations():
+    from hermes_teammates.acp_outline import navigation
+    noise = ["type: 'string',", "enum: ['a'],", 'object: {},', 'default: false,',
+             'record: null,', "class: 'btn',", 'export: true,', 'function: fn,',
+             "type = 'x'", 'enum  : []', 'record=value', 'type' + ' ' * 256 + ': 1']
+    data = ('\n'.join(noise * 34) + '\nexport const value = 1;\nfunction handle() {}').encode()
+    item = navigation({'api.mjs': data})['staged_outlines']['api.mjs']
+    assert item['entries'] == ['L409: export const value = 1;', 'L410: function handle() {}']
+    assert not item['truncated']
+
+
+@pytest.mark.parametrize('name', ['spec.mjs', 'spec.js', 'spec.ts', 'spec.tsx'])
+def test_quoted_test_blocks_and_locations(name):
+    from hermes_teammates.acp_outline import navigation
+    lines = ["  test('first', run)", 'test(value)', 'describe("suite", run)', 'it(`case`, run)',
+             "test.skip('skip', run)", 'describe.only ( "only", run)', 'it.todo(`later`)',
+             "test.concurrent('parallel', run)", 'test.each("data")', 'it.skip(value)']
+    data = ('\n'.join(lines) + '\n' * 400).encode()
+    outlines = navigation({name: data, 'helpers.py': data})['staged_outlines']
+    assert list(outlines) == [name]
+    assert outlines[name]['entries'] == [f'L{n}: {lines[n - 1].strip()}' for n in (1, 3, 4, 5, 6, 7, 8, 9)]
+
+
 def test_bom_and_text_line_separators_do_not_forge_locations():
     from hermes_teammates.acp_outline import navigation
     data = ('\ufeffclass Report:\u2028def false_location():\n' + '\n' * 398 + 'def last():').encode()
