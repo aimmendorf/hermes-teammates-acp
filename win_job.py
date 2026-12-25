@@ -206,6 +206,7 @@ class Watch:
         self.path = path
         self.event_name = mutex_name(path) + ".read" if shared else None
         self.read = None
+        self.read_mono = None
         self.thread = None
 
     def __enter__(self):
@@ -234,13 +235,17 @@ class Watch:
         self.thread.start()
 
     def _ack(self):
-        if wait(self.ev, 30000) != 0:
+        status = wait(self.ev, 30000)
+        if status != 0:
+            self.error = c.get_last_error() if status == 0xFFFFFFFF else status
             return
         if not result(self.h, self.ov, c.byref(self.size), False):
+            self.error = c.get_last_error()
             return
         ver, sz, old, new, flags, access, share = struct.unpack_from("<HHIIIIH", self.out.raw)
         self.info = (ver, sz, old, new, flags, access, share)
         now = time.time()
+        now_mono = time.monotonic()
         if flags & 1:
             self.ack = struct.pack("<HHII", 1, 12, 0, 2)
             if not control(self.h, 0x90240, self.ack, 12, self.out, 24, c.byref(self.size), self.ov):
@@ -254,6 +259,8 @@ class Watch:
             and flags & 1
             and (not flags & 2 or (access & 1 and not access & 6))
         ):
+            # Publish the confirmation last, after both samples are available.
+            self.read_mono = now_mono
             self.read = now
 
     def verify(self):
