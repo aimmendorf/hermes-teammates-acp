@@ -162,15 +162,18 @@ def preview_assignment(service, args, *, config=None):
     role = config['teammates'][name]
     if not role.get('access'):
         return error('config_error', 'A preview requires a supervised role with explicit access.')
+    from .context_review import ContextReview
+    reviewer = getattr(service.host, 'reviewer', None)
+    reader = isinstance(reviewer, ContextReview) and reviewer.supports_role(role)
     try:
         if (role.get('web_research') or role['access'] == 'public_only') and args.keys() & {'source_root', 'read_paths', 'writable_paths'}:
             raise ValueError('Public research accepts no project scope.')
         has_reads = 'read_paths' in args
         local = role['route'] == 'bifrost-local' and bool(bifrost_kind(role))
         writer = codex_writer_role(role) or (local and role['access'] == 'scoped_write')
-        if has_reads and ('source_root' not in args or (role['route'] != 'agy-acp' and not (writer or local))
+        if has_reads and ('source_root' not in args or (role['route'] != 'agy-acp' and not (reader or writer or local))
                           or role['access'] not in ('scoped_write', 'read_only')):
-            raise ValueError('Only private AGY/local roles or staged writers with a source_root may stage read_paths.')
+            raise ValueError('Staged reads require a private AGY, local or tool-free Codex role with a source_root.')
         if 'source_root' in args and role['access'] != 'scoped_write' and not has_reads:
             raise ValueError('A read-only source_root requires explicit read_paths.')
         # A legacy inspection-only preview can still inspect preview_root. A real
@@ -191,10 +194,7 @@ def preview_assignment(service, args, *, config=None):
     base = name.removesuffix('_backup')
     native = role['route'] != 'agy-acp'
     unsupported = []
-    from .context_review import ContextReview
-    reviewer = getattr(service.host, 'reviewer', None)
-    context_only = isinstance(reviewer, ContextReview) and reviewer.supports_role(role)
-    if native and not (context_only or writer or bifrost_kind(role)):
+    if native and not (reader or writer or bifrost_kind(role)):
         features = service.host.features()
         unsupported = [key for key in ('route', 'reasoning_effort') if role[key] and not features.get(key)]
     return dict(ok=True, preview_only=True, dispatched=False, teammate=name,
@@ -206,7 +206,7 @@ def preview_assignment(service, args, *, config=None):
                 quota=quota_for(read_snapshot(), role['route'], role['model']),
                 execution_blocked=('Dry run; no Bifrost request' if bifrost_kind(role) else
                                    'Dry run; no staged write requested' if writer else
-                                   'Dry run; no context review requested' if context_only else
+                                   'Dry run; no context review requested' if reader else
                                    'Native tool isolation not verified' if native else 'Dry run; no ACP turn requested'))
 
 MAX_INPUT = 1024 * 1024
@@ -261,7 +261,8 @@ def approved_inputs(plan):
     if actual != names or root != plan['preview_root']:
         raise ValueError('Noncanonical source.')
     snapshots, contents = {}, {}
-    remaining = MAX_PROMPT_BYTES if local or codex_writer_role(plan) else None
+    codex_reader = plan['route'] == 'openai-codex' and plan['access'] == 'read_only'
+    remaining = MAX_PROMPT_BYTES if local or codex_reader or codex_writer_role(plan) else None
     for i, name in enumerate(names):
         file = Path(root) / name
         lineage = []

@@ -18,7 +18,7 @@ _WRITABLE = _p('array', 'Exact relative file names under source_root for staged 
 
 _CONSENT = {
     'source_root': _p('string', 'Absolute project Git root outside Hermes data for this staged assignment.', minLength=1),
-    'read_paths': _p('array', 'Existing read-only inputs for AGY, bifrost-local or staged Codex, relative to source_root; separate from writable_paths.',
+    'read_paths': _p('array', 'Existing files relative to source_root, separate from writable_paths. Optional for AGY, bifrost-local and Codex readers or writers. Codex receives full text, not file tools (128 KiB total request).',
                      items={'type': 'string', 'maxLength': 512}, uniqueItems=True, minItems=1, maxItems=64),
     'edit_plan': _p('array', 'Optional AGY test fixture only. Omit for autonomous coding. No read_paths or new files with a fixture.',
         minItems=1, maxItems=64, items={'type': 'object', 'additionalProperties': False,
@@ -62,7 +62,7 @@ SPECS = {
          'writable_paths': _WRITABLE,
          'goal': _p('string', 'The complete task. The teammate does not see this conversation, so include what it needs. '
                          'Required on supervised routes. Ordinary roles can use the kanban_task title instead.'),
-         'context': _p('string', 'Private AGY/local excerpts or tool-free Codex text (not paths). Required for Codex reviewer.'),
+         'context': _p('string', 'Private AGY/local or read-only Codex excerpts. Codex reviewer requires context or staged read_paths; both are allowed.'),
          'source_run_ids': _p('array', 'Optional: run_ids of finished runs in this conversation, from any teammate, '
                                       'whose results this teammate should get verbatim (for example the scout\'s '
                                       'research for the writer). Use instead of pasting results into context.',
@@ -92,7 +92,7 @@ SPECS = {
          'fresh_session': _p('boolean', 'Force session/new instead of forking an eligible private AGY revision.'),
          'preview': _p('boolean', 'Use with request_approval to preview a supervised revision.'),
          'goal': _p('string', 'Explicit, self-contained supervised revision brief.'),
-         'context': _p('string', 'Private AGY/local or context-only Codex revision: diff and excerpts, not paths.'),
+         'context': _p('string', 'Private AGY/local or read-only Codex excerpts. Restate scope: Codex reviewer requires context or staged read_paths.'),
          'feedback': _p('string', 'What to change, at most 4000 characters.', minLength=1, maxLength=4000),
          'teammate': _p('string', 'Teammate name; defaults to the one that worked this card last.'),
          'wait_seconds': _p('number', 'Seconds to wait for the new run, 0-300 (0 = return at once).',

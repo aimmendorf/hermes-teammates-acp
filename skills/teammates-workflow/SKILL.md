@@ -76,11 +76,13 @@ The ceiling is 900s. Repeat `teammate_wait` in 300s chunks while the run is pend
   after detection). The host allows three public HTTPS requests including redirects, then sends
   the pages back in the same session. Verify the returned citations independently. No MCP or
   automatic fallback. Other web_only roles still analyze supplied text without browsing.
-- Context-only Codex: pass the actual diff and excerpts in `context`, not paths. A reviewer
-  requires `context`. If the roster says **automatic**, call directly without approval fields,
-  just as for AGY. No file, shell, web, history or inherited tools. For a nonautomatic `context
-  only` entry use `preview` with `request_approval`, the desktop /teammate-approve command and
-  the identical proposal with `preview_id`. Never substitute a route for a preview-only role.
+- Tool-free Codex readers: send inline `context` (diff or excerpts), a project Git `source_root` with
+  existing relative `read_paths`, or both. The reviewer requires at least one. Restate scope on revisions.
+  Codex receives the full text of each named file, not filesystem access. The complete UTF-8 JSON request
+  must fit in 128 KiB; narrow the scope rather than clipping. No tools, history or `writable_paths`.
+  For **automatic** roles call directly. For a nonautomatic “context only” entry, use `preview` with
+  `request_approval`, the desktop /teammate-approve command and the identical proposal with `preview_id`.
+  Never substitute a route for a preview-only role.
 
 1. `teammate_assign(teammate, goal, context?)` starts a run and returns a `run_id` at once. Add
    `wait_seconds` (up to 300) when you need this one result now.

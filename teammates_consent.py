@@ -97,6 +97,9 @@ def _proposal(service, name, args):
                 input_visibility='public' if plan['access'] in ('web_only', 'public_only') else 'private',
                 time_limit_seconds=limit, acceptance_check=args['acceptance_check'],
                 feedback=args.get('feedback'), claim_ttl_seconds=config['claim_ttl_seconds'])
+    codex_reader = plan['route'] == 'openai-codex' and plan['access'] == 'read_only'
+    if codex_reader and 'edit_plan' in args:
+        return error('invalid_preview', 'Codex read-only reviews do not accept edit_plan.')
     bifrost = plan['route'] in BIFROST_ROUTES
     if bifrost and 'edit_plan' in args:
         return error('invalid_preview', 'Bifrost does not accept edit_plan.')
@@ -118,7 +121,7 @@ def _proposal(service, name, args):
         private_agy = plan['route'] == 'agy-acp' and plan['access'] in ('read_only', 'scoped_write')
         native = isinstance(reviewer, ContextReview) and reviewer.supports_role(role)
         if not (private_agy or native or plan['route'] == 'bifrost-local') or not isinstance(text, str) or not text.strip() or len(text) > 8000:
-            return error('invalid_preview', 'Explicit excerpts require private AGY, local or context-only Codex.')
+            return error('invalid_preview', 'Explicit excerpts require private AGY, local or read-only Codex.')
         plan['context'] = text
     if 'public_brief' in args:
         brief = args['public_brief']
@@ -137,6 +140,8 @@ def _proposal(service, name, args):
             request_body(plan, contents)
         elif plan.get('staged_writer'):
             CodexStagedWriter.request_body(plan, contents)
+        elif codex_reader:
+            ContextReview.request_body(plan, contents)
     except PromptTooLarge:
         return error('invalid_scope', 'Staged request must fit in 128 KiB of UTF-8 JSON.')
     if plan['access'] == 'scoped_write' and plan['route'] == 'agy-acp':
