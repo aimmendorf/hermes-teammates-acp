@@ -1,5 +1,7 @@
 """Scoped, single-turn staged file operations for an isolated ACP transport. Not an OS sandbox."""
 import hashlib
+import json
+import logging
 import stat
 import tempfile
 from dataclasses import dataclass
@@ -122,6 +124,7 @@ class _Call:
     phase: str = 'started'
     pending: dict | None = None
     before: bytes | None = None
+    expect_failed: bool = False
 
     @property
     def granted(self):
@@ -165,14 +168,61 @@ class EditGuard:
         require(isinstance(value, str) and value in forms)
 
     @staticmethod
-    def read_range(raw):
-        require(not raw.keys() - {'Path', 'StartLine', 'EndLine', 'ByteOffset'}, 'read_extra_keys')
-        for field in ('StartLine', 'EndLine', 'ByteOffset'):
+    def _read_issue(raw, args):
+        fields = ('StartLine', 'EndLine', 'ByteOffset')
+        allowed = {'Path', *fields}
+        require(not raw.keys() - allowed, 'read_extra_keys')
+        if not isinstance(args, dict):
+            return 'range', args, 'args_mismatch'
+        require(not args.keys() - allowed, 'read_extra_keys')
+        # Compare types as well as values: dict equality accepts 1 == True == 1.0.
+        for field in (*fields, 'Path'):
+            value, echo = raw.get(field), args.get(field)
+            if (field in raw) != (field in args) or type(value) is not type(echo) or value != echo:
+                return field if field in fields else 'range', echo, 'args_mismatch'
+        # A numeric error must not hide a second, non-recoverable type error.
+        for field in fields:
+            if raw.get(field) is not None and type(raw[field]) is not int:
+                return field, raw[field], 'non_int'
+        for field in fields:
             if field in raw:
-                require(type(raw[field]) is int and raw[field] >= (0 if field == 'ByteOffset' else 1),
-                        'read_bounds')
-        if 'StartLine' in raw and 'EndLine' in raw:
-            require(raw['StartLine'] <= raw['EndLine'], 'read_bounds')
+                if raw[field] is None:
+                    return field, None, 'null'
+                if raw[field] < (0 if field == 'ByteOffset' else 1):
+                    return field, raw[field], 'lt_min'
+        if 'StartLine' in raw and 'EndLine' in raw and raw['StartLine'] > raw['EndLine']:
+            return 'range', raw['StartLine'], 'reversed'
+
+    def read_range(self, call, tool):
+        raw = tool['rawInput']
+        require(isinstance(raw, dict), 'input_mismatch')
+        status = tool.get('status')
+        issue = self._read_issue(raw, tool.get('args', raw))
+        if call.expect_failed and status == 'completed':
+            # A corrected echo cannot turn a rejected range into a successful read.
+            issue = self._read_issue(call.raw, call.raw)
+        if issue:
+            field, value, violation = issue
+            single = tool.get('sessionUpdate') == 'tool_call' and status in ('completed', 'failed')
+            # Valid reads may omit args. Recovery requires positive, typed agreement.
+            retryable = (not self.steps and 'args' in tool and raw == call.raw
+                         and violation in ('lt_min', 'reversed', 'null')
+                         and status in ('pending', 'in_progress', 'failed'))
+            if not call.expect_failed or not retryable:
+                self._warn_bounds(field, value, violation, status, single, retryable)
+            require(retryable, 'read_bounds')
+            call.expect_failed = True
+        require(raw == call.raw, 'input_mismatch')
+
+    def _warn_bounds(self, field, value, violation, status, single, retryable):
+        if type(status) is not str or status not in ('pending', 'in_progress', 'completed', 'failed'):
+            status = 'other'
+        tag = type(value).__name__ if type(value) in (int, bool, float, str, type(None)) else 'other'
+        logging.getLogger(__name__).warning(json.dumps(dict(
+            event='guard_read_bounds', field=field, value_type=tag, violation=violation,
+            status=status, single_frame=single, retryable=retryable,
+            is_zero=value == 0 if type(value) is int else None,
+            is_negative=value < 0 if type(value) is int else None, failures=self.failures)))
 
     @staticmethod
     def validate_edit(raw, creating):
@@ -207,7 +257,8 @@ class EditGuard:
         call = _Call(name, kind, raw)
         if kind == 'read':
             require(name in self.workspace.expected, 'read_out_of_scope')
-            self.read_range(raw)
+            call.raw = raw.copy()  # Bind later echoes to the original scalar inputs.
+            self.read_range(call, tool)
             return call
         require(plan['access'] == 'scoped_write', 'edit_out_of_scope')
         if self.steps:
@@ -234,14 +285,14 @@ class EditGuard:
                                    'locations', 'content', 'name', 'args', 'rawOutput'}, 'tool_shape')
         expected = 'read_file' if call.kind == 'read' else 'write_file' if call.creating else 'edit_file'
         require(tool['kind'] == call.kind and tool.get('name', expected) == expected, 'unexpected_tool')
-        for field in ('rawInput', 'args') if 'args' in tool else ('rawInput',):
-            raw = tool[field]
-            require(isinstance(raw, dict) and raw == call.raw, 'input_mismatch')
-            # Python dictionary equality alone treats 1 == True and 0 == False.
-            if call.kind == 'read':
-                self.read_range(raw)
-            elif call.creating:
-                require(raw['Overwrite'] is False, 'create_shape')
+        if call.kind == 'read':
+            self.read_range(call, tool)
+        else:
+            for field in ('rawInput', 'args') if 'args' in tool else ('rawInput',):
+                raw = tool[field]
+                require(isinstance(raw, dict) and raw == call.raw, 'input_mismatch')
+                if call.creating:
+                    require(raw['Overwrite'] is False, 'create_shape')
         if 'rawOutput' in tool:
             if call.kind == 'edit' and tool['status'] == 'completed':
                 require(tool['rawOutput'] == {}, 'output_shape')
@@ -291,7 +342,7 @@ class EditGuard:
             require(isinstance(key, str) and key.strip() and key not in self.seen, 'call_id')
             require(len(self.seen) < 256, 'call_limit')
             # AGY may report a read in one frame. Edits always need a prior grant.
-            single = kind == 'read' and (state == 'completed' or (state == 'failed' and not self.steps))
+            single = kind == 'read' and state in ('completed', 'failed')
             if not single and state not in ('pending', 'in_progress'):
                 label = state if state in ('completed', 'failed') else 'other'
                 raise GuardError('start_shape:status_' + label)
@@ -300,6 +351,7 @@ class EditGuard:
             call = self.proposal(tool)
             self.match(call, tool, display=single)
             if single:
+                require(not self.steps or state != 'failed', 'start_shape:status_failed')
                 self._finish(call, tool)
                 self.seen.add(key)
                 return
@@ -344,6 +396,7 @@ class EditGuard:
             require(self.failures <= 5, 'failure_limit')
             return
         if kind == 'read':
+            require(not call.expect_failed, 'read_bounds')
             require(state == 'completed' and (call.phase in ('started', 'pending') or call.granted), 'read_order')
             self.verify()
             self.reads.add(call.name)
@@ -366,9 +419,17 @@ class EditGuard:
             self.completed.append(call.step or {'path': call.name, 'expect': 'edit'})
         self.failures = 0
 
+    def _permission_call(self, tool):
+        call = self.calls[tool['toolCallId']]
+        if call.expect_failed:
+            # Even a corrected permission payload cannot authorize a rejected range.
+            self._warn_bounds(*self._read_issue(call.raw, call.raw), tool.get('status'), False, False)
+            raise GuardError('read_bounds')
+        return call
+
     def request(self, params):
         tool = params['toolCall']
-        call = self.calls[tool['toolCallId']]
+        call = self._permission_call(tool)
         require(call.phase == 'pending' and call.pending is None, 'permission_order')
         self.match(call, tool)
         require(tool['status'] == 'pending' and tool.get('sessionUpdate', 'tool_call') == 'tool_call')
@@ -380,7 +441,7 @@ class EditGuard:
 
     def decide(self, session_id, tool_call, options):
         parsed = tool_call.model_dump(mode='json', by_alias=True, exclude_none=True)
-        call = self.calls[parsed['toolCallId']]
+        call = self._permission_call(parsed)
         params = call.pending
         require(call.phase == 'pending' and params is not None and session_id == params['sessionId'],
                 'permission_order')

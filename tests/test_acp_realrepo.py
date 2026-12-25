@@ -193,8 +193,15 @@ def test_no_publication_and_sanitized_ledger(batch, case):
 def test_invalid_offset_and_location(guard, tmp_path, offset, line):
     event = read(tmp_path, 'r', 'a', ByteOffset=offset)
     event['locations'][0]['line'] = line
-    with pytest.raises(ValueError):
+    if offset == -1:
+        # An invalid integer offset may only proceed to an AGY failure.
         guard.update(event)
+        with pytest.raises(ValueError, match='^guard:read_bounds$'):
+            guard.update(dict(event, sessionUpdate='tool_call_update', status='completed'))
+    else:
+        reason = 'location_shape' if type(offset) is int else 'read_bounds'
+        with pytest.raises(ValueError, match=f'^guard:{reason}$'):
+            guard.update(event)
 
 
 @pytest.mark.parametrize('hunks', [[], [{}], [dict(PAIR, extra=True)], [dict(PAIR, Target='')],
