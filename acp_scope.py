@@ -2,6 +2,7 @@
 import hashlib
 import json
 import logging
+import re
 import stat
 import tempfile
 from dataclasses import dataclass
@@ -26,6 +27,12 @@ class GuardError(ValueError):
 def require(condition, code='invalid_action'):
     if not condition:
         raise GuardError(code)
+
+
+def _diagnostic_status(status):
+    if type(status) is str and status in ('pending', 'in_progress', 'completed', 'failed'):
+        return status
+    return 'other'
 
 
 def identity(path):
@@ -215,8 +222,7 @@ class EditGuard:
         require(raw == call.raw, 'input_mismatch')
 
     def _warn_bounds(self, field, value, violation, status, single, retryable):
-        if type(status) is not str or status not in ('pending', 'in_progress', 'completed', 'failed'):
-            status = 'other'
+        status = _diagnostic_status(status)
         tag = type(value).__name__ if type(value) in (int, bool, float, str, type(None)) else 'other'
         logging.getLogger(__name__).warning(json.dumps(dict(
             event='guard_read_bounds', field=field, value_type=tag, violation=violation,
@@ -243,6 +249,43 @@ class EditGuard:
                     and all(isinstance(s, str) and '\0' not in s and len(s.encode()) <= MAX_INPUT
                             for s in pair.values()) and pair['Target'], 'edit_shape')
 
+    def _unmatched_path_category(self, value):
+        # Diagnostics only, after exact matching failed. Never make a Path from peer text.
+        if not value.strip():
+            return 'empty_or_whitespace'
+        if re.match(r'[/\\](?:[/\\]|(?:\?\?|device|dosdevices)[/\\])', value, re.IGNORECASE):
+            return 'unc_or_device'
+        if not re.match(r'(?:[A-Za-z]:)?[/\\]', value):
+            return 'relative'
+
+        root = self.workspace.path
+        # Compare literal components, including a possible /C:/ display prefix.
+        parts = re.split(r'[/\\]', value)
+        if root.drive and parts[0] == '':
+            parts = parts[1:]
+        base = root.as_posix().rstrip('/').split('/')
+        if [p.casefold() for p in parts[:len(base)]] != [p.casefold() for p in base]:
+            return 'outside_workspace'
+        tail = parts[len(base):]
+        if '.' in tail or '..' in tail:
+            return 'traversal_in_workspace'
+        suffix = [p.casefold() for p in tail]
+        if any(suffix == name.casefold().split('/') for name in self.workspace.plan['source_snapshot']):
+            return 'case_or_sep_variant'
+        return 'unstaged_in_workspace'
+
+    def _reject_scope(self, tool, category):
+        plan = self.workspace.plan
+        kind = tool['kind']
+        status = _diagnostic_status(tool.get('status'))
+        single = tool.get('sessionUpdate') == 'tool_call' and status in ('completed', 'failed')
+        logging.getLogger(__name__).warning(json.dumps({
+            'event': 'guard_out_of_scope', 'kind': kind, 'category': category, 'status': status,
+            'single_frame': single, 'staged_count': len(plan['source_snapshot']),
+            'has_read_paths': bool(plan.get('read_paths')),
+        }))
+        raise GuardError('read_out_of_scope' if kind == 'read' else 'edit_out_of_scope')
+
     def proposal(self, tool):
         kind = tool['kind']
         require(kind in ('read', 'edit'), 'unexpected_tool')
@@ -253,14 +296,16 @@ class EditGuard:
         name = next((n for n in plan['source_snapshot'] if raw['Path'] in
                      (str(self.workspace.path / n), (self.workspace.path / n).as_posix())), None)
         if name is None:
-            raise GuardError('read_out_of_scope' if kind == 'read' else 'edit_out_of_scope')
+            self._reject_scope(tool, self._unmatched_path_category(raw['Path']))
         call = _Call(name, kind, raw)
         if kind == 'read':
-            require(name in self.workspace.expected, 'read_out_of_scope')
+            if name not in self.workspace.expected:
+                self._reject_scope(tool, 'absent_new_file')
             call.raw = raw.copy()  # Bind later echoes to the original scalar inputs.
             self.read_range(call, tool)
             return call
-        require(plan['access'] == 'scoped_write', 'edit_out_of_scope')
+        if plan['access'] != 'scoped_write':
+            self._reject_scope(tool, 'read_only_edit')
         if self.steps:
             require(len(self.completed) < len(self.steps), 'plan_order')
             step = self.steps[len(self.completed)]
@@ -268,10 +313,12 @@ class EditGuard:
                 'Path': raw['Path'], 'Target': step['target'], 'Replacement': step['replacement']}, 'plan_mismatch')
             call.step = step
             return call
-        require(name in plan['writable_paths'], 'edit_out_of_scope')
+        if name not in plan['writable_paths']:
+            self._reject_scope(tool, 'read_only_edit')
         call.creating = name not in self.workspace.expected
         if call.creating:
-            require(bool(plan['source_snapshot'][name].get('absent')), 'edit_out_of_scope')
+            if not plan['source_snapshot'][name].get('absent'):
+                self._reject_scope(tool, 'unstaged_in_workspace')
             require('write_to_file' in plan['tools']
                     and not any(c.name == name for c in self.calls.values()), 'create_exists')
         else:

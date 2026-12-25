@@ -70,6 +70,8 @@ The ceiling is 900s. Repeat `teammate_wait` in 300s chunks while the run is pend
 - AGY read-only roles: supply `source_root` and explicit `read_paths` to read only those staged
   copies. Without files, send a self-contained brief. No commands or test execution.
   Both private AGY modes allow `context` excerpts. Restate scope on every revision.
+  Stage every helper, config or pattern file referenced in an AGY brief in `read_paths` or excerpt it in
+  `context` because out-of-scope reads abort the turn immediately.
 - Research: send a public `goal` and `public_brief` without project data, history, context or paths.
   With `web_research: true` in the roster, public role instructions are included. The researcher chooses
   its own queries and pages. Only native search is enabled (three starts; overrun stops the job

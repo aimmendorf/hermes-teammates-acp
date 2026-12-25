@@ -547,6 +547,10 @@ class AcpLifecycle:
                             changed = plan['changed_since_parent'] if attempt.session_mode == 'forked' else None
                             brief.update(navigation(stage.expected, changed))
                             brief.update(read_paths=plan['read_paths'], writable_paths=plan['writable_paths'])
+                            brief['scope_note'] = (
+                                'Use ONLY the exact absolute paths in staged_paths verbatim. Use read_file only '
+                                'on existing files; edit only files listed in writable_paths. Never pass relative '
+                                'paths, original repository paths or unstaged files: any out-of-scope path aborts the turn.')
                             if writer_role:
                                 brief['new_paths'] = [n for n, info in plan['source_snapshot'].items()
                                                       if info.get('absent')]
