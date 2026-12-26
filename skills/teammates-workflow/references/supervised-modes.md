@@ -35,12 +35,15 @@ The ceiling is 900s. Repeat `teammate_wait` in 300s chunks while the run is pend
   `changes.diff` and `staged/`. Check the patch independently; it is not applied automatically.
   The staged Codex writer sends all named file contents to the pinned model, without tools.
   Supply the spec in the goal, acceptance check or read-only files, not in `context`. The
-  entire UTF-8 request must fit in 128 KiB; narrow the paths rather than clipping files.
+  entire UTF-8 request must fit in 384 KiB (bifrost-local writers: 128 KiB); narrow the paths rather than
+  clipping files.
 - **AGY read-only roles:** supply `source_root` and explicit `read_paths` to read only those staged
   copies. Without files, send a self-contained brief. No commands or test execution.
-  Both private AGY modes allow `context` excerpts. Restate scope on every revision.
+  Both private AGY modes allow `context` excerpts (up to 64,000 characters). Restate scope on every revision.
   Stage every helper, config or pattern file referenced in an AGY brief in `read_paths` or excerpt it in
-  `context` because out-of-scope reads abort the turn immediately.
+  `context`. Out-of-scope reads are refused: a freeform turn tolerates at most 5 out-of-scope read attempts,
+  each of which must fail; a completed out-of-scope read, an out-of-scope edit or any miss in a fixed
+  `edit_plan` fails the turn immediately.
 - **Research:** send a public `goal` and `public_brief` without project data, history, context or paths.
   With `web_research: true` in the roster, public role instructions are included. The researcher chooses
   its own queries and pages. Only native search is enabled (three starts; overrun stops the job
@@ -50,7 +53,10 @@ The ceiling is 900s. Repeat `teammate_wait` in 300s chunks while the run is pend
 - **Tool-free Codex readers:** send inline `context` (diff or excerpts), a project Git `source_root` with
   existing relative `read_paths`, or both. The reviewer requires at least one. Restate scope on revisions.
   Codex receives the full text of each named file, not filesystem access. The complete UTF-8 JSON request
-  must fit in 128 KiB; narrow the scope rather than clipping. No tools, history or `writable_paths`.
-  For **automatic** roles call directly. For a nonautomatic “context only” entry, use `preview` with
-  `request_approval`, the desktop /teammate-approve command and the identical proposal with `preview_id`.
+  must fit in 384 KiB (bifrost-local: 128 KiB); narrow the scope rather than clipping. Inline `context` is
+  limited to 64,000 characters. No tools, history or `writable_paths`.
+  For **automatic** roles call directly; they skip the approval dialog and its 12,000-byte proposal cap.
+  For a nonautomatic “context only” entry, use `preview` with `request_approval`, the desktop
+  /teammate-approve command and the identical proposal with `preview_id`. That proposal must fit the
+  12,000-byte dialog without clipping.
   Never substitute a route for a preview-only role.

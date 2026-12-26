@@ -364,6 +364,30 @@ def test_supervised_registration_exposes_command_not_tool(desk, plugin):
         assert not keys & {'approved', 'token', 'session_id', 'session_key'}
 
 
+def test_interactive_dialog_cap_only(ready):
+    from hermes_teammates.teammates_consent import MAX_APPROVAL_BYTES
+    before = ready.snapshot()
+    result = ready.stage(goal='g' * MAX_APPROVAL_BYTES)
+    assert result['error'] == 'invalid_preview' and result['message'] == 'Shorten the proposal. Approval must not be clipped.'
+    assert not ready.prompts and not ready.plans and before == ready.snapshot()
+
+
+@pytest.mark.parametrize('size', [64000, 64001])
+def test_agy_context_is_policy_sized(desk, size):
+    from hermes_teammates import teammates_consent as tc
+    role = desk.rig.raw['teammates']['worker']
+    for key in ('automatic_context', 'staged_writer'):
+        role.pop(key, None)
+    role.update(route='agy-acp', access='read_only', model='example')
+    args = {k: v for k, v in desk.args.items() if k in tc.FIELDS | tc.REQUIRED}
+    plan = tc._proposal(desk.rig.service, tc.ASSIGN, dict(args, context='雪' * size))
+    if size > tc.MAX_CONTEXT_CHARS:
+        assert plan['error'] == 'invalid_preview', plan
+        return
+    assert 'error' not in plan and plan['context'] == '雪' * size, plan
+    assert tc.MAX_APPROVAL_BYTES < len(tc._json(plan)) <= tc.MAX_AUTOMATIC_PROPOSAL_BYTES
+
+
 def test_role_changed_before_confirmation_never_prompts(ready):
     before = ready.snapshot()
     ref = ready.stage()['preview_id']

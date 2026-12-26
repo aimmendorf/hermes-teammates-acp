@@ -168,14 +168,14 @@ def test_reject_before_claim(reader, case):
 def oversized(reader):
     result = rejected(reader)
     assert result['error'] == 'invalid_scope'
-    assert result['message'] == 'Staged request must fit in 128 KiB of UTF-8 JSON.'
+    assert result['message'] == 'Staged request must fit in 384 KiB of UTF-8 JSON.'
 
 
 def test_raw_limit_stops_at_first_excess_byte(reader, monkeypatch):
     from hermes_teammates import route_policy
 
-    limit = route_policy.MAX_PROMPT_BYTES
-    assert limit == 128 * 1024
+    limit = route_policy.MAX_CODEX_PROMPT_BYTES
+    assert limit == 384 * 1024 and route_policy.MAX_PROMPT_BYTES == 128 * 1024
     (reader.source / 'notes').write_bytes(b'a' * limit)
     (reader.source / 'extra').write_bytes(b'!')
     reader.args['read_paths'] = ['notes', 'extra', 'unlisted']
@@ -195,7 +195,7 @@ def test_raw_limit_stops_at_first_excess_byte(reader, monkeypatch):
 @pytest.mark.parametrize('mode', ['escaping', 'combined'])
 def test_encoded_request_boundary(reader, mode):
     from hermes_teammates.context_review import ContextReview
-    from hermes_teammates.route_policy import MAX_PROMPT_BYTES, PromptTooLarge
+    from hermes_teammates.route_policy import MAX_CODEX_PROMPT_BYTES, MAX_PROMPT_BYTES, PromptTooLarge
 
     if mode == 'combined':
         reader.args['context'] = '©' * 1200
@@ -204,8 +204,8 @@ def test_encoded_request_boundary(reader, mode):
     seed = ('"\\\n' * 700 if mode == 'escaping' else '雪').encode()
     body = ContextReview.request_body(plan, {'notes': seed})
     size = len(json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode())
-    exact = seed + b'x' * (MAX_PROMPT_BYTES - size)
-    assert len(exact) + 1 < MAX_PROMPT_BYTES
+    exact = seed + b'x' * (MAX_CODEX_PROMPT_BYTES - size)
+    assert MAX_PROMPT_BYTES < len(exact) and len(exact) + 1 < MAX_CODEX_PROMPT_BYTES
     target = reader.source / 'notes'
     target.write_bytes(exact + b'!')
     oversized(reader)
@@ -214,8 +214,48 @@ def test_encoded_request_boundary(reader, mode):
     target.write_bytes(exact)
     assert dispatch(reader)['kanban_outcome'] == 'review'
     raw, = reader.requests
-    assert len(raw) == MAX_PROMPT_BYTES
+    assert len(raw) == MAX_CODEX_PROMPT_BYTES
     assert brief(raw)['files'] == {'notes': exact.decode()}
+
+
+@pytest.mark.parametrize('size', [64000, 64001])
+def test_automatic_context_limit(reader, size):
+    from hermes_teammates.route_policy import MAX_CODEX_PROMPT_BYTES, MAX_PROMPT_BYTES
+    from hermes_teammates.teammates_consent import MAX_APPROVAL_BYTES, MAX_CONTEXT_CHARS, _json
+
+    assert MAX_CONTEXT_CHARS == 64000
+    text = '雪' * size  # Six ASCII-escaped bytes per character in the proposal.
+    if size > MAX_CONTEXT_CHARS:
+        assert rejected(reader, context=text)['error'] == 'invalid_preview'
+        return
+    plan = reader.stage(context=text)
+    assert plan.get('approval') == 'policy', plan.get('message')
+    assert len(_json(plan)) > MAX_APPROVAL_BYTES and not reader.prompts
+    assert dispatch(reader, context=text)['kanban_outcome'] == 'review'
+    raw, = reader.requests
+    assert MAX_PROMPT_BYTES < len(raw) <= MAX_CODEX_PROMPT_BYTES
+    assert brief(raw)['context'] == text
+
+
+def test_interactive_dialog_cap_only(reader):
+    from hermes_teammates.teammates_consent import MAX_APPROVAL_BYTES
+
+    reader.rig.raw['teammates']['reviewer']['automatic_context'] = False
+    before = reader.snapshot()
+    result = reader.stage(context='c' * MAX_APPROVAL_BYTES)
+    assert result['error'] == 'invalid_preview' and result['message'] == 'Shorten the proposal. Approval must not be clipped.'
+    assert not reader.prompts and not reader.requests and before == reader.snapshot()
+    assert reader.stage(context='c' * 100)['approval'] == 'pending'
+
+
+def test_automatic_hard_ceiling(reader, monkeypatch):
+    from hermes_teammates import teammates_consent
+
+    assert teammates_consent.MAX_AUTOMATIC_PROPOSAL_BYTES == 1024 * 1024
+    monkeypatch.setattr(teammates_consent, 'MAX_AUTOMATIC_PROPOSAL_BYTES', 20000)
+    assert reader.stage(context='c' * 13000)['approval'] == 'policy'
+    result = rejected(reader, context='c' * 19000)
+    assert result['error'] == 'invalid_preview' and 'supervised proposal limit' in result['message']
 
 
 @pytest.mark.parametrize('when', ['before', 'during'])

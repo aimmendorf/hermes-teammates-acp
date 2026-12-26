@@ -471,9 +471,68 @@ def test_no_network_on_unsafe_configuration(private, bad):
 def test_large_prompt_before_dispatch(private):
     (private.src / 'spec').write_bytes(b'x' * 131073)
     try:
-        assert private.desk.call()['error'] == 'invalid_scope' and not private.gets
+        result = private.desk.call()
+        assert result['error'] == 'invalid_scope' and not private.gets
+        assert result['message'] == 'Staged request must fit in 128 KiB of UTF-8 JSON.'
     finally:
         (private.src / 'spec').write_bytes(b'PRIVATE spec')
+
+
+def test_prompt_caps_by_route():
+    from hermes_teammates.route_policy import MAX_CODEX_PROMPT_BYTES, MAX_PROMPT_BYTES, max_prompt_bytes
+
+    assert (MAX_PROMPT_BYTES, MAX_CODEX_PROMPT_BYTES) == (128 * 1024, 384 * 1024)
+    codex = {'route': 'openai-codex', 'model': 'm'}
+    assert max_prompt_bytes(dict(codex, access='read_only')) == MAX_CODEX_PROMPT_BYTES
+    assert max_prompt_bytes(dict(codex, access='scoped_write', staged_writer=True)) == MAX_CODEX_PROMPT_BYTES
+    assert max_prompt_bytes(dict(codex, access='scoped_write')) == MAX_PROMPT_BYTES
+    for role in (LOCAL, WRITER, FREE):
+        assert max_prompt_bytes(role) == MAX_PROMPT_BYTES
+
+
+@pytest.mark.parametrize('mode', ['review', 'writer'])
+@pytest.mark.parametrize('extra', [0, 1])
+def test_local_exact_request_cap(private, mode, extra):
+    from hermes_teammates.bifrost_runner import request_body
+    from hermes_teammates.route_policy import MAX_PROMPT_BYTES
+
+    g = private
+    if mode == 'writer':
+        writer(g)
+    plan = g.desk.stage()
+    assert plan.get('approval') == 'policy', plan
+    names = plan['writable_paths'] + plan['read_paths']
+    files = {n: (g.src / n).read_bytes() for n in names if (g.src / n).exists()}
+    pad = MAX_PROMPT_BYTES - len(request_body(plan, files)) + extra
+    (g.src / 'spec').write_bytes(b'PRIVATE spec' + b'x' * pad)
+    try:
+        if extra:
+            result = g.desk.call()
+            assert result['error'] == 'invalid_scope' and not (g.gets or g.posts or g.keys)
+            assert result['message'] == 'Staged request must fit in 128 KiB of UTF-8 JSON.'
+            return
+        saved = row(g, dispatch(g.desk))
+        assert saved['kanban_outcome'] == 'review', saved['error']
+        (_, _, _, body), = g.posts
+        assert len(json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode()) == MAX_PROMPT_BYTES
+    finally:
+        (g.src / 'spec').write_bytes(b'PRIVATE spec')
+
+
+@pytest.mark.parametrize('size', [64000, 64001])
+def test_local_context_limit(private, size):
+    g = private
+    g.desk.args['context'] = 'c' * size
+    if size > 64000:
+        before = g.desk.snapshot()
+        result = g.desk.call()
+        assert result['error'] == 'invalid_preview' and not (g.gets or g.posts or g.keys)
+        assert before == g.desk.snapshot()
+        return
+    saved = row(g, dispatch(g.desk))
+    assert saved['kanban_outcome'] == 'review', saved['error']
+    (_, _, _, body), = g.posts
+    assert json.loads(body['messages'][-1]['content'])['context'] == 'c' * size
 
 
 def test_cancel_private_request(private):

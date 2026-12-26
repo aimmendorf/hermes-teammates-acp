@@ -210,11 +210,18 @@ def preview_assignment(service, args, *, config=None):
                                    'Native tool isolation not verified' if native else 'Dry run; no ACP turn requested'))
 
 MAX_INPUT = 1024 * 1024
-MAX_PROMPT_BYTES = 128 * 1024
+MAX_PROMPT_BYTES = 128 * 1024  # Bifrost (local and free) request bodies.
+MAX_CODEX_PROMPT_BYTES = 384 * 1024  # Tool-free openai-codex readers and staged writers.
 
 
 class PromptTooLarge(ValueError):
-    """The staged Codex request cannot fit without clipping approved inputs."""
+    """The staged request cannot fit without clipping approved inputs."""
+
+
+def max_prompt_bytes(plan):
+    """The UTF-8 JSON request ceiling for this route. Anything not a Codex reader or writer keeps 128 KiB."""
+    codex = plan.get('route') == 'openai-codex' and (plan.get('access') == 'read_only' or codex_writer_role(plan))
+    return MAX_CODEX_PROMPT_BYTES if codex else MAX_PROMPT_BYTES
 
 
 def read_input(path):
@@ -262,7 +269,7 @@ def approved_inputs(plan):
         raise ValueError('Noncanonical source.')
     snapshots, contents = {}, {}
     codex_reader = plan['route'] == 'openai-codex' and plan['access'] == 'read_only'
-    remaining = MAX_PROMPT_BYTES if local or codex_reader or codex_writer_role(plan) else None
+    remaining = max_prompt_bytes(plan) if local or codex_reader or codex_writer_role(plan) else None
     for i, name in enumerate(names):
         file = Path(root) / name
         lineage = []

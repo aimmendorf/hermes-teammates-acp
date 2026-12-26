@@ -7,7 +7,7 @@ A standalone MIT fork of Electric Sheep’s [100yenadmin/hermes-teammates](https
 Assign a Kanban card, stage only the files a worker needs, and get a **Review** handoff with a durable diff and staged files for writes. The plugin never applies the patch to your checkout.
 
 - **AGY ACP — Windows x64 only.** Supervised workers run without approval popups. `EditGuard` checks file operations against the staged scope. Deterministic `staged_outlines` help workers jump to declarations in large files. Revisions can resume a session; `session/fork` cannot pass an author’s history to a reviewer or tester, including backups.
-- **OpenAI Codex — cross-platform.** Tool-free readers accept inline `context`, existing files named by `source_root` and `read_paths`, or both. The reviewer requires at least one. Codex receives relative names and full UTF-8 contents, not repository access. The complete JSON request must fit in 128 KiB; nothing is clipped. A staged writer proposes structured edits that the plugin verifies. Use an explicit model ID available to your account; the response must match it exactly.
+- **OpenAI Codex — cross-platform.** Tool-free readers accept inline `context`, existing files named by `source_root` and `read_paths`, or both. The reviewer requires at least one. Codex receives relative names and full UTF-8 contents, not repository access. The complete JSON request must fit in 384 KiB; nothing is clipped. A staged writer proposes structured edits that the plugin verifies. Use an explicit model ID available to your account; the response must match it exactly.
 - **Optional:** [Bifrost routes and advisory quota snapshots](docs/bifrost-routes.md). Neither is required for AGY or Codex.
 
 ## Install

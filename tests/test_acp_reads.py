@@ -1,5 +1,7 @@
 """Read batches: independent wire identities; exact plans keep exclusive writes."""
+import copy
 import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -133,8 +135,11 @@ def test_bad_range_failure_budget(guard, tmp_path, caplog):
     ('output', 'invalid_action'), ('disk', 'disk_mismatch')])
 def test_bad_range_still_validates_failure(guard, tmp_path, caplog, fault, code):
     event = read(tmp_path, 'r', 'outside' if fault == 'scope' else 'a', StartLine=0)
+    status = 'failed'
     if fault == 'absent':
         del guard.workspace.expected['a']
+    if fault in ('scope', 'absent'):
+        status = 'completed'  # A failed out-of-scope read is a bounded retry; success is fatal.
     if fault not in ('scope', 'absent'):
         guard.update(event)
         event['sessionUpdate'] = 'tool_call_update'
@@ -151,7 +156,7 @@ def test_bad_range_still_validates_failure(guard, tmp_path, caplog, fault, code)
             raise OSError('private-value')
         guard.workspace.verify = dirty
     with pytest.raises(ValueError, match=f'^guard:{code}$'):
-        guard.update(dict(event, status='failed'))
+        guard.update(dict(event, status=status))
     assert not guard.reads and guard.failures == 0
     assert 'private-' not in caplog.text and tmp_path.name not in caplog.text
 
@@ -313,7 +318,7 @@ def test_read_identity(guard, tmp_path, fault):
         guard.update(event)
         event = read(tmp_path, '1', 'a')
     else:
-        event = read(tmp_path, '3', 'private')
+        event = dict(read(tmp_path, '3', 'private'), status='completed')
     with pytest.raises(ValueError):
         guard.update(event)
 
@@ -357,3 +362,347 @@ def test_batch_through_assignment(desk, tmp_path, project_repo, unfinished):
         assert result['status'] == 'failed' and result.get('kanban_outcome') != 'review'
     else:
         assert result['kanban_outcome'] == 'review'
+
+
+# Freeform reads outside the staged inputs: tracked to a failure, never granted.
+OPTIONS = [dict(kind='reject_once', optionId='deny-id', name='Deny'),
+           dict(kind='allow_once', optionId='allow-id', name='Allow')]
+TEXT = [{'type': 'content', 'content': {'type': 'text', 'text': 'private-text'}}]
+
+
+def prepare(guard):
+    guard.workspace.plan['source_snapshot']['new'] = {'absent': True}
+    guard.cancel = threading.Event()
+    checks = []
+    guard.workspace.verify = lambda *args, **kwargs: checks.append((args, kwargs))
+    return checks
+
+
+def outside(tmp_path, key, category, status='pending'):
+    path = {'relative': 'a', 'outside_workspace': str(tmp_path.parent / 'private-elsewhere' / 'a'),
+            'unstaged_in_workspace': str(tmp_path / 'private-unstaged'),
+            'absent_new_file': str(tmp_path / 'new')}[category]
+    raw = {'Path': path}
+    return dict(sessionUpdate='tool_call', status=status, toolCallId=key, kind='read', title='Read',
+                name='read_file', locations=[{'path': path}], rawInput=raw, args=raw.copy())
+
+
+def advance(event, status, **extra):
+    return dict(event, sessionUpdate='tool_call_update', status=status, **extra)
+
+
+def permit(guard, event, choices=None, session='s', options=OPTIONS):
+    from acp.schema import ToolCallUpdate
+
+    tool = {k: v for k, v in event.items() if k != 'sessionUpdate'}
+    tool['status'] = 'pending'
+    guard.request(dict(sessionId='s', options=options, toolCall=tool))
+    picked = [SimpleNamespace(kind=o['kind'], option_id=o['optionId']) for o in (choices or options)]
+    return guard.decide(session, ToolCallUpdate.model_validate(tool), picked)
+
+
+def scope_log(caplog):
+    found = [json.loads(r.getMessage()) for r in caplog.records if r.name == 'hermes_teammates.acp_scope']
+    return [item for item in found if item['event'] == 'guard_out_of_scope']
+
+
+def entry(category, status, single, retryable, kind='read'):
+    return {'event': 'guard_out_of_scope', 'kind': kind, 'category': category, 'status': status,
+            'single_frame': single, 'staged_count': 3, 'has_read_paths': False, 'retryable': retryable}
+
+
+def sanitized(caplog, tmp_path):
+    assert all(s not in caplog.text for s in ('private-', tmp_path.name))
+
+
+def test_denied_out_of_scope_read_then_staged_edit(guard, tmp_path, caplog):
+    checks = prepare(guard)
+    event = outside(tmp_path, 'oos', 'unstaged_in_workspace')
+    guard.update(event)
+    call = guard.calls['oos']
+    assert call.out_of_scope == 'unstaged_in_workspace' and call.expect_failed and call.name is None
+    assert permit(guard, event) == 'deny-id'
+    assert call.phase == 'denied' and not call.granted and call.pending is None
+    with pytest.raises(ValueError, match='^guard:permission_order$'):
+        permit(guard, event)
+    guard.update(advance(event, 'in_progress'))
+    assert call.phase == 'denied' and not call.granted
+    with pytest.raises(ValueError, match='^guard:pending_order$'):
+        guard.update(advance(event, 'pending'))
+    settled = len(checks)
+    guard.update(advance(event, 'failed', rawOutput='private-output', content=TEXT))
+    assert checks[settled:] == [((), {})]  # The settled workspace was verified unchanged.
+    assert not guard.calls and not guard.reads and guard.failures == 1 and guard.scope_misses == 1
+    assert not list(tmp_path.iterdir())
+    # A valid staged edit still needs, and receives, its own grant.
+    path = str(tmp_path / 'a')
+    raw = dict(Path=path, Target='old', Replacement='new')
+    edit = dict(sessionUpdate='tool_call', toolCallId='w', kind='edit', name='edit_file', title='Edit',
+                status='pending', locations=[{'path': path}], rawInput=raw, args=dict(raw))
+    diff = [dict(type='diff', path=path, oldText='old', newText='new')]
+    guard.update(edit)
+    assert permit(guard, dict(edit, content=diff)) == 'allow-id'
+    guard.workspace.staged_bytes = lambda name: (b'new', None)
+    guard.update(advance(edit, 'in_progress'))
+    guard.update(advance(edit, 'completed', content=diff, rawOutput={}))
+    assert guard.completed == [{'path': 'a', 'expect': 'edit'}] and guard.workspace.expected['a'] == b'new'
+    assert guard.failures == 0 and guard.scope_misses == 1 and not guard.calls
+    assert scope_log(caplog) == [entry('unstaged_in_workspace', 'pending', False, True)]
+    sanitized(caplog, tmp_path)
+
+
+@pytest.mark.parametrize('category', ['relative', 'outside_workspace', 'unstaged_in_workspace',
+                                      'absent_new_file'])
+def test_single_failed_out_of_scope(guard, tmp_path, caplog, category):
+    checks = prepare(guard)
+    event = dict(outside(tmp_path, 'x', category, 'failed'), rawOutput='private-output', content=TEXT)
+    guard.update(event)
+    assert guard.seen == {'x'} and not guard.calls and not guard.reads
+    assert guard.failures == 1 and guard.scope_misses == 1 and checks == [((), {})]
+    assert not list(tmp_path.iterdir())
+    assert scope_log(caplog) == [entry(category, 'failed', True, True)]
+    sanitized(caplog, tmp_path)
+    with pytest.raises(ValueError, match='^guard:call_id$'):
+        guard.update(event)
+
+
+@pytest.mark.parametrize('start,steps', [('pending', ['in_progress']), ('in_progress', ['in_progress']),
+                                         ('pending', ['pending', 'in_progress']), ('in_progress', [])])
+def test_out_of_scope_progress(guard, tmp_path, caplog, start, steps):
+    prepare(guard)
+    event = outside(tmp_path, 'x', 'absent_new_file', start)
+    guard.update(event)
+    for status in steps:
+        guard.update(advance(event, status))
+        assert not guard.calls['x'].granted
+    guard.update(advance(event, 'failed'))
+    assert not guard.calls and not guard.reads and guard.failures == 1
+    assert scope_log(caplog) == [entry('absent_new_file', start, False, True)]
+
+
+@pytest.mark.parametrize('route', ['single', 'update', 'progress', 'denied', 'denied-progress'])
+def test_out_of_scope_completion_is_fatal(guard, tmp_path, caplog, route):
+    prepare(guard)
+    event = outside(tmp_path, 'x', 'outside_workspace')
+    if route == 'single':
+        final = dict(event, status='completed', content=TEXT)
+    else:
+        guard.update(event)
+        if route.startswith('denied'):
+            assert permit(guard, event) == 'deny-id'
+        if route.endswith('progress'):
+            guard.update(advance(event, 'in_progress'))
+        final = advance(event, 'completed', content=TEXT)
+    with pytest.raises(ValueError, match='^guard:read_out_of_scope$'):
+        guard.update(final)
+    assert not guard.reads and not guard.failures
+    last = scope_log(caplog)[-1]
+    assert last == entry('outside_workspace', 'completed', route == 'single', False)
+    sanitized(caplog, tmp_path)
+
+
+@pytest.mark.parametrize('alternate', [False, True])
+def test_out_of_scope_budget(guard, tmp_path, caplog, alternate):
+    prepare(guard)
+    for i in range(5):
+        guard.update(outside(tmp_path, f'x{i}', 'relative', 'failed'))
+        if alternate:
+            guard.update(dict(read(tmp_path, f'ok{i}', 'a'), status='completed'))
+    assert guard.scope_misses == 5 and guard.failures == (0 if alternate else 5)
+    for status in ('failed', 'pending'):
+        with pytest.raises(ValueError, match='^guard:failure_limit$'):
+            guard.update(outside(tmp_path, 'x-' + status, 'relative', status))
+    assert not guard.calls and guard.reads == ({'a'} if alternate else set())
+    assert [item['retryable'] for item in scope_log(caplog)] == [True] * 5 + [False] * 2
+
+
+@pytest.mark.parametrize('fault,code', [('disk', 'disk_mismatch'), ('location', 'location_shape'),
+    ('echo', 'read_bounds'), ('extra', 'read_extra_keys'), ('bounds', 'read_bounds'),
+    ('output', 'invalid_action'), ('tool', 'unexpected_tool'), ('shape', 'tool_shape')])
+@pytest.mark.parametrize('single', [True, False])
+def test_out_of_scope_still_validates(guard, tmp_path, caplog, fault, code, single):
+    prepare(guard)
+    event = outside(tmp_path, 'x', 'outside_workspace', 'failed' if single else 'in_progress')
+    if not single:
+        guard.update(event)
+        event = advance(event, 'failed')
+    event = copy.deepcopy(event)
+    if fault == 'disk':
+        def dirty(*args, **kwargs):
+            raise OSError('private-value')
+        guard.workspace.verify = dirty
+    elif fault == 'location':
+        event['locations'] = [{'path': str(tmp_path / 'a')}]
+    elif fault == 'echo':
+        event['args']['Path'] = str(tmp_path / 'a')
+    elif fault == 'extra':
+        event['args']['private-key'] = 'private-value'
+    elif fault == 'bounds':
+        event['rawInput']['StartLine'] = event['args']['StartLine'] = True
+    elif fault == 'output':
+        event['content'] = [{'type': 'terminal', 'terminalId': 'private-value'}]
+    elif fault == 'tool':
+        event['name'] = 'edit_file'
+    else:
+        event['private-key'] = 'private-value'
+    with pytest.raises(ValueError, match=f'^guard:{code}$'):
+        guard.update(event)
+    assert not guard.reads and guard.failures == 0
+    sanitized(caplog, tmp_path)
+
+
+@pytest.mark.parametrize('fault,code', [('session', 'permission_order'), ('choices', 'invalid_action'),
+                                        ('duplicate', 'invalid_action'), ('cancel', 'cancelled')])
+def test_denied_read_keeps_permission_checks(guard, tmp_path, fault, code):
+    prepare(guard)
+    event = outside(tmp_path, 'x', 'unstaged_in_workspace')
+    guard.update(event)
+    options, choices, session = OPTIONS, None, 's'
+    if fault == 'session':
+        session = 'other'
+    elif fault == 'choices':
+        choices = OPTIONS[::-1]
+    elif fault == 'duplicate':
+        options = [dict(o, optionId='same') for o in OPTIONS]
+    else:
+        guard.cancel.set()
+    with pytest.raises(ValueError, match=f'^guard:{code}$'):
+        permit(guard, event, choices, session, options)
+    assert guard.calls['x'].phase == 'pending' and not guard.calls['x'].granted and not guard.reads
+
+
+@pytest.mark.parametrize('status', ['pending', 'in_progress', 'failed', 'completed'])
+def test_fixed_plan_out_of_scope_read_is_fatal(guard, tmp_path, caplog, status):
+    prepare(guard)
+    guard.steps = [dict(path='a', target='old', replacement='new', expect='edit')]
+    with pytest.raises(ValueError, match='^guard:read_out_of_scope$'):
+        guard.update(outside(tmp_path, 'x', 'unstaged_in_workspace', status))
+    assert not guard.calls and not guard.seen and not guard.scope_misses and not guard.failures
+    assert scope_log(caplog) == [entry('unstaged_in_workspace', status, status in ('failed', 'completed'),
+                                       False)]
+
+
+@pytest.mark.parametrize('target,category', [('private-other', 'unstaged_in_workspace'), ('b', 'read_only_edit')])
+@pytest.mark.parametrize('status', ['pending', 'in_progress'])
+def test_freeform_out_of_scope_edit_is_immediate(guard, tmp_path, caplog, target, category, status):
+    prepare(guard)
+    path = str(tmp_path / target)
+    edit = dict(sessionUpdate='tool_call', toolCallId='w', kind='edit', name='edit_file', title='Edit',
+                status=status, locations=[{'path': path}],
+                rawInput=dict(Path=path, Target='other', Replacement='x'))
+    with pytest.raises(ValueError, match='^guard:edit_out_of_scope$'):
+        guard.update(edit)
+    assert not guard.calls and not guard.seen and not guard.scope_misses
+    assert scope_log(caplog) == [entry(category, status, False, False, kind='edit')]
+
+
+def bounded(event, **bounds):
+    event = copy.deepcopy(event)
+    event['rawInput'].update(bounds)
+    event['args'].update(bounds)
+    return event
+
+
+@pytest.mark.parametrize('prior', [4, 5])
+@pytest.mark.parametrize('bounds', [{}, {'StartLine': 0}])
+def test_failure_budget_spans_out_of_scope(guard, tmp_path, caplog, prior, bounds):
+    checks = prepare(guard)
+    for i in range(prior):
+        event = read(tmp_path, f'f{i}', 'a')
+        guard.update(event)
+        guard.update(advance(event, 'failed'))
+    assert guard.failures == prior and not guard.scope_misses
+    settled = len(checks)
+    oos = bounded(outside(tmp_path, 'x', 'relative', 'failed'), **bounds)
+    if prior == 5:
+        with pytest.raises(ValueError, match='^guard:failure_limit$'):
+            guard.update(oos)
+    else:
+        guard.update(oos)  # Negative control: the last unit of budget is still retryable.
+    # The terminal failure is still verified and counted before the limit applies.
+    assert checks[settled:] == [((), {})] and guard.failures == prior + 1 and guard.scope_misses == 1
+    assert not guard.calls and not guard.reads
+    assert scope_log(caplog) == [entry('relative', 'failed', True, prior < 5)]
+    sanitized(caplog, tmp_path)
+
+
+@pytest.mark.parametrize('bounds', [{'StartLine': 0}, {'EndLine': -1}, {'ByteOffset': -1},
+                                    {'EndLine': None}, {'StartLine': 3, 'EndLine': 2}])
+@pytest.mark.parametrize('start', ['pending', 'in_progress'])
+@pytest.mark.parametrize('sdk_args', [True, False])
+def test_denied_out_of_scope_bad_range(guard, tmp_path, caplog, bounds, start, sdk_args):
+    from acp.schema import ToolCallUpdate
+
+    checks = prepare(guard)
+    event = bounded(outside(tmp_path, 'x', 'unstaged_in_workspace', start), **bounds)
+    guard.update(event)
+    call = guard.calls['x']
+    assert call.expect_failed and call.out_of_scope == 'unstaged_in_workspace'
+    if start == 'in_progress':
+        guard.update(advance(event, 'pending'))
+    if sdk_args:
+        assert permit(guard, event) == 'deny-id'
+    else:
+        # The parsed SDK model omits args that request() verified on the wire.
+        tool = {k: v for k, v in event.items() if k != 'sessionUpdate'}
+        tool['status'] = 'pending'
+        guard.request(dict(sessionId='s', options=OPTIONS, toolCall=tool))
+        parsed = ToolCallUpdate.model_validate({k: v for k, v in tool.items() if k not in ('args', 'name')})
+        picked = [SimpleNamespace(kind=o['kind'], option_id=o['optionId']) for o in OPTIONS]
+        assert guard.decide('s', parsed, picked) == 'deny-id'
+    assert call.phase == 'denied' and not call.granted and call.pending is None
+    guard.update(advance(event, 'in_progress'))
+    settled = len(checks)
+    guard.update(advance(event, 'failed'))
+    assert checks[settled:] == [((), {})]
+    assert not guard.calls and not guard.reads and guard.failures == 1 and guard.scope_misses == 1
+    assert scope_log(caplog) == [entry('unstaged_in_workspace', start, False, True)]
+    sanitized(caplog, tmp_path)
+
+
+@pytest.mark.parametrize('fault,code', [('echo', 'read_bounds'), ('dropped', 'read_bounds'),
+    ('changed', 'input_mismatch'), ('location', 'location_shape'), ('decide', 'read_bounds')])
+def test_out_of_scope_bad_range_permission_checks(guard, tmp_path, fault, code):
+    from acp.schema import ToolCallUpdate
+
+    prepare(guard)
+    event = bounded(outside(tmp_path, 'x', 'unstaged_in_workspace'), StartLine=0)
+    guard.update(event)
+    tool = copy.deepcopy({k: v for k, v in event.items() if k != 'sessionUpdate'})
+    if fault == 'echo':
+        tool['args']['StartLine'] = False
+    elif fault == 'dropped':
+        del tool['args']
+    elif fault == 'changed':
+        tool['rawInput']['StartLine'] = tool['args']['StartLine'] = 1
+    elif fault == 'location':
+        tool['locations'] = [{'path': str(tmp_path / 'a')}]
+    with pytest.raises(ValueError, match=f'^guard:{code}$'):
+        guard.request(dict(sessionId='s', options=OPTIONS, toolCall=tool))
+        # Wire args cannot vouch for a parsed rawInput that no longer matches them.
+        changed = {k: v for k, v in tool.items() if k not in ('args', 'name')}
+        changed['rawInput'] = dict(tool['rawInput'], StartLine=1)
+        picked = [SimpleNamespace(kind=o['kind'], option_id=o['optionId']) for o in OPTIONS]
+        guard.decide('s', ToolCallUpdate.model_validate(changed), picked)
+    call = guard.calls['x']
+    assert call.phase == 'pending' and not call.granted and not guard.reads and not guard.failures
+
+
+@pytest.mark.parametrize('end', ['unfinished', 'completed'])
+@pytest.mark.parametrize('denied', [False, True])
+def test_out_of_scope_bad_range_never_succeeds(guard, tmp_path, caplog, end, denied):
+    prepare(guard)
+    event = bounded(outside(tmp_path, 'x', 'outside_workspace'), StartLine=0)
+    guard.update(event)
+    if denied:
+        assert permit(guard, event) == 'deny-id'
+    if end == 'unfinished':
+        with pytest.raises(ValueError, match='^guard:unfinished_call$'):
+            guard.result({})
+        assert not guard.calls['x'].granted
+    else:
+        with pytest.raises(ValueError, match='^guard:read_out_of_scope$'):
+            guard.update(advance(event, 'completed', content=TEXT))
+        assert scope_log(caplog)[-1] == entry('outside_workspace', 'completed', False, False)
+    assert not guard.reads and not guard.failures
+    sanitized(caplog, tmp_path)

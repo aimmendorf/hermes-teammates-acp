@@ -244,7 +244,8 @@ def test_cancellation_before_reply(writer):
 @pytest.mark.parametrize('case', ['flag', 'inject', 'model', 'toolsets', 'effort', 'fixture', 'overlap',
                                   'missing-read', 'total-bytes', 'escaping', 'context', 'subclass', 'stale'])
 def test_writer_denied_before_claim(writer, case):
-    from hermes_teammates.codex_writer import MAX_PROMPT_BYTES, CodexStagedWriter
+    from hermes_teammates.codex_writer import CodexStagedWriter
+    from hermes_teammates.route_policy import MAX_CODEX_PROMPT_BYTES
 
     role = writer.rig.raw['teammates'][ROLE]
     before = writer.snapshot()
@@ -274,7 +275,7 @@ def test_writer_denied_before_claim(writer, case):
     elif case in ('total-bytes', 'escaping'):
         char = 'é' if case == 'total-bytes' else '\n'
         for name in ['src.py', 'spec.txt']:
-            writer.saved[name] = (char * (MAX_PROMPT_BYTES // 4)).encode()
+            writer.saved[name] = (char * (MAX_CODEX_PROMPT_BYTES // 4)).encode()
             (writer.source / name).write_bytes(writer.saved[name])
     elif case == 'context':
         writer.args['context'] = 'unexpected'
@@ -288,7 +289,7 @@ def test_writer_denied_before_claim(writer, case):
     result = writer.call()
     assert not result['ok'] and not result.get('run_id'), result
     if case in ('total-bytes', 'escaping'):
-        assert result['error'] == 'invalid_scope' and '128 KiB' in result['message']
+        assert result['error'] == 'invalid_scope' and result['message'] == 'Staged request must fit in 384 KiB of UTF-8 JSON.'
     assert before == writer.snapshot() and not writer.requests and not list(writer.artifacts.iterdir())
 
 
@@ -309,9 +310,9 @@ def test_writer_revision_and_absent_only(writer):
 
 def test_over_limit_stops_before_collecting_entire_bundle(writer, monkeypatch):
     from hermes_teammates import route_policy
-    from hermes_teammates.codex_writer import MAX_PROMPT_BYTES
+    from hermes_teammates.route_policy import MAX_CODEX_PROMPT_BYTES
 
-    writer.saved['src.py'] = b'x' * (MAX_PROMPT_BYTES + 1)
+    writer.saved['src.py'] = b'x' * (MAX_CODEX_PROMPT_BYTES + 1)
     (writer.source / 'src.py').write_bytes(writer.saved['src.py'])
     read = route_policy.read_input
     seen = []
@@ -323,13 +324,15 @@ def test_over_limit_stops_before_collecting_entire_bundle(writer, monkeypatch):
     monkeypatch.setattr(route_policy, 'read_input', observe)
     before = writer.snapshot()
     result = writer.call()
-    assert result['error'] == 'invalid_scope' and '128 KiB' in result['message']
+    assert result['error'] == 'invalid_scope' and '384 KiB' in result['message']
     assert 'src.py' in seen and 'spec.txt' not in seen
     assert not writer.requests and writer.snapshot() == before
 
 
-def test_exact_request_cap_and_utf8(writer):
-    from hermes_teammates.codex_writer import MAX_PROMPT_BYTES, CodexStagedWriter
+@pytest.mark.parametrize('extra', [0, 1])
+def test_exact_request_cap_and_utf8(writer, extra):
+    from hermes_teammates.codex_writer import CodexStagedWriter
+    from hermes_teammates.route_policy import MAX_CODEX_PROMPT_BYTES, MAX_PROMPT_BYTES
     from test_acp_scope import dispatch
 
     plan = writer.stage()
@@ -337,9 +340,18 @@ def test_exact_request_cap_and_utf8(writer):
     body = CodexStagedWriter.request_body(plan, files)
     count = len(json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode())
     spec = writer.source / 'spec.txt'
-    writer.saved[spec.name] += b'x' * (MAX_PROMPT_BYTES - count)
+    writer.saved[spec.name] += b'x' * (MAX_CODEX_PROMPT_BYTES - count + extra)
     spec.write_bytes(writer.saved[spec.name])
+    if extra:
+        before = writer.snapshot()
+        result = writer.call()
+        assert result['error'] == 'invalid_scope' and result['message'] == 'Staged request must fit in 384 KiB of UTF-8 JSON.'
+        assert before == writer.snapshot() and not writer.requests and not list(writer.artifacts.iterdir())
+        return
     writer.edits = [dict(CREATE, content='é' * (1024 * 1024 // 2))]
     row = dispatch(writer)
     assert row['kanban_outcome'] == 'review', row
     assert (writer.artifacts / row['run_id'] / 'staged' / CREATE['path']).stat().st_size == 1024 * 1024
+    sent, = writer.requests
+    size = len(json.dumps(sent, ensure_ascii=False, separators=(',', ':')).encode())
+    assert size == MAX_CODEX_PROMPT_BYTES and size > MAX_PROMPT_BYTES

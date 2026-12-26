@@ -96,7 +96,14 @@ def test_single_frame_read_guard(guard, tmp_path, status, fault):
             raise OSError('locked')
         guard.workspace.verify = changed
     elif fault == 'scope':
-        event['rawInput']['Path'] = str(tmp_path / 'other')
+        other = str(tmp_path / 'other')
+        event['rawInput']['Path'] = event['args']['Path'] = event['locations'][0]['path'] = other
+        if status == 'failed':
+            # Freeform: a failed out-of-scope read is a bounded, counted retry.
+            guard.update(event)
+            assert guard.failures == 1 and guard.scope_misses == 1
+            assert not guard.calls and not guard.reads
+            return
     elif fault == 'args':
         event['args']['StartLine'] = True
     else:

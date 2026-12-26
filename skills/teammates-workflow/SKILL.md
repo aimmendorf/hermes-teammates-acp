@@ -26,7 +26,7 @@ budgets or permissions.
 - **Supervised roster essentials:** supply `board`, `kanban_task`, `teammate`, `goal`, `time_limit_seconds`
   (180-300s read-only/1–3 files; 480-600s for 4+ files; max 900s) and `acceptance_check`. Prefer 1-4 files in
   `writable_paths` per card (each under 1 MiB) and stage every referenced file in `read_paths` or `context`
-  (out-of-scope AGY reads abort immediately). Check `changes.diff` and `staged/` independently; never silently
+  (`context` up to 64,000 characters). AGY refuses out-of-scope reads: a freeform turn tolerates at most 5 out-of-scope read attempts, each of which must fail; a completed out-of-scope read, an out-of-scope edit or any miss in a fixed `edit_plan` fails the turn immediately. Codex requests fit 384 KiB, Bifrost 128 KiB. Check `changes.diff` and `staged/` independently; never silently
   retry, switch providers or promote edits.
 - **Tool flow:**
   1. `teammate_assign(teammate, goal, context?)` returns a `run_id` immediately; add `wait_seconds` (up to 300)

@@ -75,3 +75,25 @@ def test_roster_fields_the_skill_names_exist(plugin):
     text = SKILL.read_text()
     named = {field for field in ('model', 'route', 'reasoning_effort') if f'`{field}`' in text}
     assert named == {'model', 'route', 'reasoning_effort'} and named <= plugin.teammates_config.FIELDS
+
+
+def test_payload_limits_match_code_and_schemas(plugin):
+    from hermes_teammates import route_policy, teammates_consent
+    assert (route_policy.MAX_PROMPT_BYTES, route_policy.MAX_CODEX_PROMPT_BYTES) == (128 * 1024, 384 * 1024)
+    assert (teammates_consent.MAX_CONTEXT_CHARS, teammates_consent.MAX_APPROVAL_BYTES) == (64000, 12000)
+    modes = (SKILL.parent / 'references/supervised-modes.md').read_text(encoding='utf-8')
+    for doc in (SKILL.read_text(encoding='utf-8'), modes):
+        flat = ' '.join(doc.split())
+        assert '384 KiB' in flat and '128 KiB' in flat and '64,000 characters' in flat
+        assert 'at most 5 out-of-scope read attempts, each of which must fail' in flat
+        assert 'a completed out-of-scope read' in flat and 'failed read after completion' not in flat
+        assert 'abort immediately' not in flat
+        assert 'abort the turn immediately' not in flat and 'fit in 128 KiB;' not in flat
+    assert modes.count('12,000-byte') == 2
+    specs = plugin.teammates_tools.SPECS
+    for name in ('teammate_assign', 'teammate_request_changes'):
+        properties = specs[name][1]
+        assert '384 KiB total UTF-8 request; bifrost-local 128 KiB' in properties['read_paths']['description']
+        # Ordinary roles share this argument: describe the supervised limit without a schema cap.
+        assert 'at most 64000 characters on supervised routes' in properties['context']['description']
+        assert 'maxLength' not in properties['context']

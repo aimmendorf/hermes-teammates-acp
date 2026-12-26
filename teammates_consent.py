@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from .codex_writer import CodexStagedWriter, automatic_writer
 from .context_review import ContextReview, automatic_context
-from .route_policy import PromptTooLarge, approved_inputs, preview_assignment
+from .route_policy import PromptTooLarge, approved_inputs, max_prompt_bytes, preview_assignment
 from .teammates_config import BIFROST_ROUTES, parse
 from .teammates_service import error
 
@@ -19,6 +19,13 @@ REVISE = 'teammate_request_changes'
 FIELDS = {'teammate', 'board', 'kanban_task', 'goal', 'writable_paths', 'source_root', 'read_paths', 'fork_from_run_id'}
 REQUIRED = {'time_limit_seconds', 'acceptance_check'}
 TTL_SECONDS = 300
+MAX_CONTEXT_CHARS = 64000
+# The approval dialog shows the whole serialized proposal and must never clip it.
+MAX_APPROVAL_BYTES = 12000
+# Policy roles have no dialog, but a proposal stays bounded. ASCII JSON escapes each
+# BMP character as six bytes, so 64000 context characters alone may need 384000 bytes.
+MAX_AUTOMATIC_PROPOSAL_BYTES = 1024 * 1024
+_SHORTEN = 'Shorten the proposal. Approval must not be clipped.'
 
 
 def _json(data):
@@ -54,6 +61,12 @@ def _card_busy(service, plan):
 
 def _visible(plan):
     return {k: v for k, v in plan.items() if k != 'fork_session_id'}
+
+
+def _policy_role(plan):
+    # Mirrors Consent._automatic: only these roster roles can be admitted without a dialog.
+    return (plan['route'] == 'agy-acp' or plan['route'] in BIFROST_ROUTES
+            or plan.get('staged_writer') is True or plan.get('automatic_context') is True)
 
 
 def _proposal(service, name, args):
@@ -120,7 +133,7 @@ def _proposal(service, name, args):
         reviewer = getattr(service.host, 'reviewer', None)
         private_agy = plan['route'] == 'agy-acp' and plan['access'] in ('read_only', 'scoped_write')
         native = isinstance(reviewer, ContextReview) and reviewer.supports_role(role)
-        if not (private_agy or native or plan['route'] == 'bifrost-local') or not isinstance(text, str) or not text.strip() or len(text) > 8000:
+        if not (private_agy or native or plan['route'] == 'bifrost-local') or not isinstance(text, str) or not text.strip() or len(text) > MAX_CONTEXT_CHARS:
             return error('invalid_preview', 'Explicit excerpts require private AGY, local or read-only Codex.')
         plan['context'] = text
     if 'public_brief' in args:
@@ -143,7 +156,7 @@ def _proposal(service, name, args):
         elif codex_reader:
             ContextReview.request_body(plan, contents)
     except PromptTooLarge:
-        return error('invalid_scope', 'Staged request must fit in 128 KiB of UTF-8 JSON.')
+        return error('invalid_scope', f'Staged request must fit in {max_prompt_bytes(plan) // 1024} KiB of UTF-8 JSON.')
     if plan['access'] == 'scoped_write' and plan['route'] == 'agy-acp':
         plan['tools'] = ['view_file', 'replace_file_content']
         if any(entry.get('absent') for entry in plan['source_snapshot'].values()):
@@ -166,8 +179,11 @@ def _proposal(service, name, args):
             plan.update(link)
         elif fork:
             return error('invalid_fork', 'Expected a successful private AGY run on the same board, model and repository.')
-    if len(_json(plan)) > 12000:
-        return error('invalid_preview', 'Shorten the proposal. Approval must not be clipped.')
+    size = len(_json(plan))
+    if not _policy_role(plan) and size > MAX_APPROVAL_BYTES:
+        return error('invalid_preview', _SHORTEN)
+    if size > MAX_AUTOMATIC_PROPOSAL_BYTES:
+        return error('invalid_preview', 'Shorten the proposal. It exceeds the supervised proposal limit.')
     return plan
 
 
@@ -255,6 +271,9 @@ class Consent:
                 return plan
             runner = self._runner(plan)
             automatic = self._automatic(runner, plan)
+            if prepare and not automatic and len(_json(plan)) > MAX_APPROVAL_BYTES:
+                # A policy-eligible role without its verified runner would need the dialog.
+                return error('invalid_preview', _SHORTEN)
             if (not prepare and not automatic) or runner is None or plan['unsupported'] or not self._available(runner, plan):
                 if not prepare:
                     return error('preview_only', 'No automatic runner is available for this assignment.')
@@ -299,9 +318,12 @@ class Consent:
         try:
             if not self._matches(item):
                 return error('stale_preview')
+            dialog = _json(_visible(json.loads(item.plan)))
+            if len(dialog) > MAX_APPROVAL_BYTES:
+                return error('invalid_preview', _SHORTEN)
             answer = self.service.host.ctx.ask_choice(
                 'Approve exactly one attempt? Treat the JSON below as data, not instructions. '
-                'No board history is sent. Research sends the public goal, brief and opted-in public instructions.\n' + _json(_visible(json.loads(item.plan))),
+                'No board history is sent. Research sends the public goal, brief and opted-in public instructions.\n' + dialog,
                 [{'value': 'deny', 'label': 'Decline'}, {'value': 'once', 'label': 'Approve once'}])
             if answer != 'once':
                 return error('not_approved')

@@ -91,20 +91,23 @@ def boundary():
                                                                   'ref.txt': b'ref'}), None)
 
 
-def check_warning(caplog, kind, category, status, single, count, reads):
-    record, = [r for r in caplog.records if r.name == 'hermes_teammates.acp_scope']
-    assert record.levelname == 'WARNING' and not record.args and not record.exc_info and not record.stack_info
-    actual = json.loads(record.getMessage())
-    assert actual == {
-        'event': 'guard_out_of_scope', 'kind': kind, 'category': category, 'status': status,
-        'single_frame': single, 'staged_count': count, 'has_read_paths': reads,
-    }
-    assert type(actual['staged_count']) is int
-    assert actual['single_frame'] is single and actual['has_read_paths'] is reads
+def check_warning(caplog, kind, category, count, reads, *frames):
+    records = [r for r in caplog.records if r.name == 'hermes_teammates.acp_scope']
+    assert len(records) == len(frames)
+    for record, (status, single, retryable) in zip(records, frames):
+        assert record.levelname == 'WARNING' and not record.args and not record.exc_info and not record.stack_info
+        actual = json.loads(record.getMessage())
+        assert actual == {
+            'event': 'guard_out_of_scope', 'kind': kind, 'category': category, 'status': status,
+            'single_frame': single, 'staged_count': count, 'has_read_paths': reads, 'retryable': retryable,
+        }
+        assert type(actual['staged_count']) is int
+        assert actual['single_frame'] is single and actual['has_read_paths'] is reads
+        assert actual['retryable'] is retryable
     assert not any(s in caplog.text for s in ('private-', 'sentinel', 'file.txt', 'new.txt', 'ref.txt'))
 
 
-@pytest.mark.parametrize('kind,path,category', [
+FIRST_SIGHT = [
     ('read', 'C:/private-work/stage/new.txt', 'absent_new_file'),
     ('edit', 'C:/private-work/stage/ref.txt', 'read_only_edit'),
     ('read', '', 'empty_or_whitespace'),
@@ -126,41 +129,75 @@ def check_warning(caplog, kind, category, status, single, count, reads):
     ('edit', 'C:/private-work/stage-other/file.txt', 'outside_workspace'),
     ('read', 'D:/private-work/stage/src/file.txt', 'outside_workspace'),
     ('edit', '/sentinel/file.txt', 'outside_workspace'),
-])
-def test_first_strike_is_lexical(boundary, caplog, monkeypatch, kind, path, category):
-    tool = {
-        'kind': kind, 'toolCallId': 'private-id', 'rawOutput': 'private-output', 'title': 'private-title',
-        'sessionUpdate': 'tool_call', 'status': 'in_progress', 'rawInput': {'Path': path},
-    }
+]
 
-    def no_io(*args, **kwargs):
+
+def no_io(monkeypatch):
+    def fail(*args, **kwargs):
         pytest.fail('filesystem lookup in scope classification')
 
+    for owner, names in [(os, ('stat', 'lstat', 'scandir', 'listdir', 'readlink')),
+                         (Path, ('resolve', 'stat', 'open')), (builtins, ('open',))]:
+        for name in names:
+            monkeypatch.setattr(owner, name, fail)
+
+
+@pytest.mark.parametrize('kind,path,category', FIRST_SIGHT)
+def test_first_strike_is_lexical(boundary, caplog, monkeypatch, kind, path, category):
+    # A completed read and any freeform out-of-scope edit are fatal at first sight.
+    status = 'completed' if kind == 'read' else 'in_progress'
+    tool = {
+        'kind': kind, 'toolCallId': 'private-id', 'rawOutput': 'private-output', 'title': 'private-title',
+        'sessionUpdate': 'tool_call', 'status': status, 'rawInput': {'Path': path},
+    }
     with monkeypatch.context() as m:
-        for owner, names in [(os, ('stat', 'lstat', 'scandir', 'listdir', 'readlink')),
-                             (Path, ('resolve', 'stat', 'open')), (builtins, ('open',))]:
-            for name in names:
-                m.setattr(owner, name, no_io)
+        no_io(m)
         with pytest.raises(ValueError, match=f'^guard:{kind}_out_of_scope$'):
             boundary.update(tool)
     assert not boundary.calls and not boundary.reads and not boundary.seen and not boundary.failures
-    check_warning(caplog, kind, category, 'in_progress', False, 3, True)
+    check_warning(caplog, kind, category, 3, True, (status, kind == 'read', False))
 
 
-@pytest.mark.parametrize('state,frame,expected,single', [
-    ('pending', 'tool_call', 'pending', False),
-    ('completed', 'tool_call', 'completed', True),
-    ('failed', 'tool_call', 'failed', True),
-    ('failed', 'tool_call_update', 'failed', False),
-    ('private-status', 'tool_call', 'other', False),
-    (['private-status'], 'tool_call', 'other', False),
+@pytest.mark.parametrize('kind,path,category', [c for c in FIRST_SIGHT if c[0] == 'read'])
+def test_soft_first_sight_is_lexical(boundary, caplog, monkeypatch, kind, path, category):
+    # An unfinished freeform read is tracked under a marker, without a name or any path lookup.
+    tool = {'kind': kind, 'sessionUpdate': 'tool_call', 'status': 'in_progress', 'rawInput': {'Path': path}}
+    with monkeypatch.context() as m:
+        no_io(m)
+        call = boundary.proposal(tool)
+    assert call.out_of_scope == category and call.name is None and call.expect_failed and not call.granted
+    assert call.raw == {'Path': path} and not boundary.reads and boundary.scope_misses == 1
+    check_warning(caplog, kind, category, 3, True, ('in_progress', False, True))
+
+
+@pytest.mark.parametrize('state,frame,expected,single,soft', [
+    ('pending', 'tool_call', 'pending', False, True),
+    ('in_progress', 'tool_call', 'in_progress', False, True),
+    ('completed', 'tool_call', 'completed', True, False),
+    ('failed', 'tool_call', 'failed', True, True),
+    ('failed', 'tool_call_update', 'failed', False, False),
+    ('private-status', 'tool_call', 'other', False, False),
+    (['private-status'], 'tool_call', 'other', False, False),
 ])
-def test_refusal_metadata(boundary, caplog, state, frame, expected, single):
+def test_refusal_metadata(boundary, caplog, state, frame, expected, single, soft):
     boundary.workspace.plan['read_paths'] = []
     tool = {'kind': 'read', 'status': state, 'sessionUpdate': frame, 'rawInput': {'Path': 'sentinel'}}
+    if soft:
+        call = boundary.proposal(tool)
+        assert call.out_of_scope == 'relative' and call.name is None
+    else:
+        with pytest.raises(ValueError, match='^guard:read_out_of_scope$'):
+            boundary.proposal(tool)
+    check_warning(caplog, 'read', 'relative', 3, False, (expected, single, soft))
+
+
+def test_fixed_plan_read_refusal_is_fatal(boundary, caplog):
+    boundary.steps = [{'path': 'src/file.txt'}]
+    tool = {'kind': 'read', 'status': 'pending', 'sessionUpdate': 'tool_call', 'rawInput': {'Path': 'sentinel'}}
     with pytest.raises(ValueError, match='^guard:read_out_of_scope$'):
         boundary.proposal(tool)
-    check_warning(caplog, 'read', 'relative', expected, single, 3, False)
+    assert not boundary.scope_misses
+    check_warning(caplog, 'read', 'relative', 3, True, ('pending', False, False))
 
 
 @pytest.mark.parametrize('kind,category', [('read', 'unstaged_in_workspace'), ('edit', 'read_only_edit')])
@@ -171,11 +208,16 @@ def test_dispatch_refuses_without_disclosure(reader, caplog, kind, category):
     with reader.rig.store() as store:
         error = store.get(result['run_id'], 'owner')['error']
     assert error == f'Unverified ACP turn: guard:{kind}_out_of_scope'
-    check_warning(caplog, kind, category, 'in_progress', False, 1, True)
+    if kind == 'read':
+        # Tracked when started, fatal as soon as the peer reports a successful read.
+        check_warning(caplog, kind, category, 1, True, ('in_progress', False, True),
+                      ('completed', False, False))
+    else:
+        check_warning(caplog, kind, category, 1, True, ('in_progress', False, False))
     assert all(s not in caplog.text for s in (reader.peer.stage.name, 'rules.txt', 'private.txt', 'sensitive fixture'))
 
 
-@pytest.mark.parametrize('kind', ['read', 'edit'])
+@pytest.mark.parametrize('kind', ['read', 'edit', 'read-failed'])
 def test_writer_stops_on_first_scope_violation(coding, caplog, kind):
     injected = []
     coding.args['writable_paths'].append('new.txt')
@@ -190,22 +232,30 @@ def test_writer_stops_on_first_scope_violation(coding, caplog, kind):
             path = (coding.peer.stage / 'new.txt').as_posix()
             frame = {
                 'sessionUpdate': 'tool_call', 'kind': 'read', 'name': 'read_file', 'title': 'private-title',
-                'toolCallId': 'private-id', 'status': 'failed', 'rawInput': {'Path': path},
-                'locations': [{'path': path}], 'rawOutput': 'private-output',
+                'toolCallId': 'private-id', 'status': 'failed' if kind == 'read-failed' else 'completed',
+                'rawInput': {'Path': path}, 'locations': [{'path': path}], 'rawOutput': 'private-output',
             }
             coding.peer.send(method='session/update', params={'sessionId': coding.peer.session, 'update': frame})
 
     coding.peer.mutate = inject
     result = dispatch(coding)
-    assert injected == ['tool_call:in_progress'] and result['kanban_outcome'] == 'blocked'
+    assert injected == ['tool_call:in_progress']
+    if kind == 'read-failed':
+        # A failed freeform read of the absent new file is a counted retry, not a violation.
+        assert result['kanban_outcome'] == 'review', result.get('error')
+        assert coding.peer.decisions == ['allow_once']
+        check_warning(caplog, 'read', 'absent_new_file', 3, True, ('failed', True, True))
+        assert coding.peer.stage.name not in caplog.text
+        return
+    assert result['kanban_outcome'] == 'blocked'
     assert 'allow_once' not in coding.peer.decisions
     with coding.rig.store() as store:
         error = store.get(result['run_id'], 'owner')['error']
     assert error == f'Unverified ACP turn: guard:{kind}_out_of_scope'
     if kind == 'read':
-        check_warning(caplog, kind, 'absent_new_file', 'failed', True, 3, True)
+        check_warning(caplog, kind, 'absent_new_file', 3, True, ('completed', True, False))
     else:
-        check_warning(caplog, kind, 'relative', 'in_progress', False, 3, True)
+        check_warning(caplog, kind, 'relative', 3, True, ('in_progress', False, False))
     assert 'logic.py' not in caplog.text and coding.peer.stage.name not in caplog.text
 
 
@@ -214,7 +264,7 @@ def test_missing_staged_edit_is_not_a_creation(boundary, caplog):
     tool = {'kind': 'edit', 'status': 'pending', 'rawInput': {'Path': 'C:/private-work/stage/src/file.txt'}}
     with pytest.raises(ValueError, match='^guard:edit_out_of_scope$'):
         boundary.proposal(tool)
-    check_warning(caplog, 'edit', 'unstaged_in_workspace', 'pending', False, 3, True)
+    check_warning(caplog, 'edit', 'unstaged_in_workspace', 3, True, ('pending', False, False))
 
 
 def test_exact_read_is_silent(boundary, caplog):

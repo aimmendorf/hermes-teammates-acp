@@ -10,7 +10,7 @@ from .acp_lifecycle import AcpLifecycle, Refused
 from .acp_scope import Workspace
 from .codex_writer import _FORMAT, _RULES, _changes, _materialize, _unique_object
 from .review_artifacts import data_dir, publish
-from .route_policy import MAX_PROMPT_BYTES, PromptTooLarge
+from .route_policy import PromptTooLarge, max_prompt_bytes
 from .teammates_config import BIFROST_MODES, bifrost_kind
 
 _LOCAL = 'local-llama-swap'
@@ -171,7 +171,7 @@ def request_body(plan, files):
         body['response_format'] = {'type': 'json_schema', 'json_schema': {
             k: _FORMAT[k] for k in ('name', 'strict', 'schema')}}
     payload = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode()
-    if len(payload) > MAX_PROMPT_BYTES:
+    if len(payload) > max_prompt_bytes(plan):
         raise PromptTooLarge
     return payload
 

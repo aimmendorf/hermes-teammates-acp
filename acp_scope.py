@@ -123,7 +123,7 @@ class Workspace:
 
 @dataclass
 class _Call:
-    name: str
+    name: str | None
     kind: str
     raw: dict
     creating: bool = False
@@ -132,6 +132,10 @@ class _Call:
     pending: dict | None = None
     before: bytes | None = None
     expect_failed: bool = False
+    # Dedicated marker for a freeform read outside the staged inputs: holds the
+    # sanitized category only. Such a call has no name, never receives a grant
+    # and may only end as failed.
+    out_of_scope: str | None = None
 
     @property
     def granted(self):
@@ -149,6 +153,7 @@ class EditGuard:
         self.seen = set()
         self.completed = []
         self.failures = 0
+        self.scope_misses = 0  # Never reset: successes cannot extend this budget.
 
     @property
     def phase(self):
@@ -274,16 +279,31 @@ class EditGuard:
             return 'case_or_sep_variant'
         return 'unstaged_in_workspace'
 
-    def _reject_scope(self, tool, category):
+    def _soft_scope(self, tool):
+        # Only a freeform read that has not succeeded may be tracked to a failure.
+        status = tool.get('status')
+        return (not self.steps and tool['kind'] == 'read' and tool.get('sessionUpdate') == 'tool_call'
+                and type(status) is str and status in ('pending', 'in_progress', 'failed'))
+
+    def _reject_scope(self, tool, category, *, soft=False, kind=None):
         plan = self.workspace.plan
-        kind = tool['kind']
+        kind = kind or tool['kind']
+        if soft:
+            self.scope_misses += 1  # Total cap: counted at first sight.
+        within = soft and self.scope_misses <= 5
         status = _diagnostic_status(tool.get('status'))
         single = tool.get('sessionUpdate') == 'tool_call' and status in ('completed', 'failed')
+        # A terminal failure also spends the shared failure budget.
+        retryable = within and not (status == 'failed' and self.failures >= 5)
         logging.getLogger(__name__).warning(json.dumps({
             'event': 'guard_out_of_scope', 'kind': kind, 'category': category, 'status': status,
             'single_frame': single, 'staged_count': len(plan['source_snapshot']),
-            'has_read_paths': bool(plan.get('read_paths')),
+            'has_read_paths': bool(plan.get('read_paths')), 'retryable': retryable,
         }))
+        if within:
+            return  # _finish still verifies the workspace and counts the failure.
+        if soft:
+            raise GuardError('failure_limit')
         raise GuardError('read_out_of_scope' if kind == 'read' else 'edit_out_of_scope')
 
     def proposal(self, tool):
@@ -295,12 +315,22 @@ class EditGuard:
         # Do not resolve untrusted paths (including UNC paths) or accept aliases.
         name = next((n for n in plan['source_snapshot'] if raw['Path'] in
                      (str(self.workspace.path / n), (self.workspace.path / n).as_posix())), None)
+        category = None
         if name is None:
-            self._reject_scope(tool, self._unmatched_path_category(raw['Path']))
+            category = self._unmatched_path_category(raw['Path'])
+        elif kind == 'read' and name not in self.workspace.expected:
+            category = 'absent_new_file'
+        if category is not None:
+            if not self._soft_scope(tool):
+                self._reject_scope(tool, category)
+            # Track without a name: never build a path from peer text, never grant it.
+            call = _Call(None, kind, raw.copy(), out_of_scope=category)
+            self.read_range(call, tool)  # Shape, args and range rules still apply.
+            self._reject_scope(tool, category, soft=True)
+            call.expect_failed = True
+            return call
         call = _Call(name, kind, raw)
         if kind == 'read':
-            if name not in self.workspace.expected:
-                self._reject_scope(tool, 'absent_new_file')
             call.raw = raw.copy()  # Bind later echoes to the original scalar inputs.
             self.read_range(call, tool)
             return call
@@ -328,6 +358,9 @@ class EditGuard:
         return call
 
     def match(self, call, tool, *, display=False):
+        if call.out_of_scope and tool.get('status') == 'completed':
+            # Even after a denial, a successful out-of-scope read is never accepted.
+            self._reject_scope(tool, call.out_of_scope, kind='read')
         require(not tool.keys() - {'sessionUpdate', 'toolCallId', 'kind', 'title', 'status', 'rawInput',
                                    'locations', 'content', 'name', 'args', 'rawOutput'}, 'tool_shape')
         expected = 'read_file' if call.kind == 'read' else 'write_file' if call.creating else 'edit_file'
@@ -350,7 +383,10 @@ class EditGuard:
         location, = tool['locations']
         require(isinstance(location, dict) and set(location) in ({'path'}, {'path', 'line'})
                 and type(location.get('line', 1)) is int and location.get('line', 1) > 0, 'location_shape')
-        self.path(call.name, location['path'], display=display)
+        if call.out_of_scope:
+            require(location['path'] == call.raw['Path'], 'location_shape')  # Literal only.
+        else:
+            self.path(call.name, location['path'], display=display)
 
     def diff(self, call, tool, *, completion=False):
         diffs = tool['content']
@@ -421,6 +457,8 @@ class EditGuard:
             self._early_content(call, tool)
             if kind == 'read' and call.phase == 'pending' and call.pending is None:
                 call.phase = 'started'  # Notification-only read, not a write grant.
+            elif call.phase == 'denied' or (call.out_of_scope and call.phase == 'started'):
+                pass  # Out-of-scope or denied progress never turns into a grant.
             else:
                 require(call.phase == 'decided', 'permission_order')
                 call.phase = 'executing'
@@ -437,6 +475,8 @@ class EditGuard:
             for item in content:
                 require(set(item) == {'type', 'content'} and item['type'] == 'content'
                         and item['content']['type'] == 'text' and isinstance(item['content']['text'], str))
+        if call.out_of_scope:
+            require(state == 'failed' and not self.steps, 'read_out_of_scope')
         if state == 'failed' and not self.steps:
             self.verify(settled=True)
             self.failures += 1
@@ -468,9 +508,14 @@ class EditGuard:
 
     def _permission_call(self, tool):
         call = self.calls[tool['toolCallId']]
-        if call.expect_failed:
+        # An out-of-scope read is expected to fail but may still be asked about (and denied).
+        # It is always denied, so only an in-scope rejected range is fatal here;
+        # match() still enforces shape, args agreement and literal binding.
+        issue = (self._read_issue(call.raw, call.raw)
+                 if call.expect_failed and not call.out_of_scope else None)
+        if issue:
             # Even a corrected permission payload cannot authorize a rejected range.
-            self._warn_bounds(*self._read_issue(call.raw, call.raw), tool.get('status'), False, False)
+            self._warn_bounds(*issue, tool.get('status'), False, False)
             raise GuardError('read_bounds')
         return call
 
@@ -492,8 +537,13 @@ class EditGuard:
         params = call.pending
         require(call.phase == 'pending' and params is not None and session_id == params['sessionId'],
                 'permission_order')
-        self.match(call, parsed)
         wire = params['toolCall']
+        checked = parsed
+        if call.out_of_scope and 'args' not in parsed and 'args' in wire:
+            # The SDK model may drop args already verified on the wire by request();
+            # the equality check below still binds every field the model keeps.
+            checked = dict(parsed, args=wire['args'])
+        self.match(call, checked)
         require(parsed == {k: v for k, v in wire.items()
                            if k in parsed or k not in ('sessionUpdate', 'name', 'args')})
         choices = [(o.kind, o.option_id) for o in options]
@@ -502,6 +552,11 @@ class EditGuard:
         require(len({i for _, i in choices}) == len(choices))
         grant, = [i for kind, i in choices if kind == 'allow_once']
         deny, = [i for kind, i in choices if kind == 'reject_once']
+        if call.out_of_scope:
+            self.verify()
+            require(not self.cancel.is_set(), 'cancelled')
+            call.phase, call.pending = 'denied', None
+            return deny
         allowed = call.kind == 'read' or call.name in self.workspace.plan['writable_paths']
         require(allowed == (not call.step or call.step['expect'] == 'edit'), 'permission_scope')
         self.verify()

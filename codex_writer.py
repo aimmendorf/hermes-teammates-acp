@@ -7,7 +7,7 @@ from .acp_lifecycle import Refused
 from .acp_scope import Workspace
 from .context_review import ContextReview
 from .review_artifacts import data_dir, publish
-from .route_policy import MAX_INPUT, MAX_PROMPT_BYTES, PromptTooLarge
+from .route_policy import MAX_INPUT, PromptTooLarge, max_prompt_bytes
 from .teammates_config import codex_writer_role
 
 MAX_EDITS = 64
@@ -125,7 +125,7 @@ class CodexStagedWriter(ContextReview):
         brief['files'] = {name: data.decode('utf-8') for name, data in files.items()}
         body = cls._body(plan, _RULES + plan['instructions'], brief)
         body['text'] = {'format': _FORMAT}
-        if len(json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode()) > MAX_PROMPT_BYTES:
+        if len(json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode()) > max_prompt_bytes(plan):
             raise PromptTooLarge
         return body
 

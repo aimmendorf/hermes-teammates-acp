@@ -45,10 +45,15 @@ class Reader(Peer):
             def invalid(**fields):
                 self.send(method='session/update', params=dict(sessionId=self.session,
                     update=dict(sessionUpdate='tool_call', status='in_progress', **fields)))
-            if self.violation == 'read':
+            if self.violation in ('read', 'read-soft'):
                 private = str(self.stage / 'private.txt')
-                invalid(toolCallId='r2', name='read_file', kind='read',
-                        title='Read', rawInput={'Path': private}, locations=[{'path': private}])
+                fields = dict(toolCallId='r2', name='read_file', kind='read', title='Read',
+                              rawInput={'Path': private}, locations=[{'path': private}])
+                invalid(**fields)
+                # A successful out-of-scope read is fatal; a failed one is a bounded retry.
+                end = 'completed' if self.violation == 'read' else 'failed'
+                self.send(method='session/update', params=dict(sessionId=self.session,
+                    update=dict(sessionUpdate='tool_call_update', status=end, **fields)))
             elif self.violation == 'edit':
                 invalid(toolCallId='w1', name='edit_file', kind='edit',
                         title='Edit', rawInput=dict(Path=name, Target='rules', Replacement='x'),
@@ -102,6 +107,17 @@ def coding(desk, tmp_path, project_repo):
 
     class Coder(EditPeer):
         ops: list
+        outside = None  # Optional unstaged name: ask for, and expect denial of, a read first.
+
+        def deny_read(self):
+            path = str(self.stage / self.outside)
+            self.read_tool = dict(toolCallId='oos', kind='read', name='read_file', title='Read', status='pending',
+                                  rawInput={'Path': path}, args={'Path': path}, locations=[{'path': path}])
+            self.event('tool_call', self.read_tool)
+            options = [dict(kind=k, optionId=k + '-read', name=k) for k in ('reject_once', 'allow_once')]
+            self.send(id='deny-read', method='session/request_permission',
+                      params=dict(sessionId=self.session, options=options, toolCall=self.read_tool))
+
         def begin(self):
             self.path, raw, self.before, self.after = self.ops.pop(0)
             name = 'write_file' if self.before is None else 'edit_file'
@@ -125,6 +141,14 @@ def coding(desk, tmp_path, project_repo):
             frame = json.loads(data)
             if frame.get('method') == 'session/prompt':
                 self.turn = data
+                if self.outside:
+                    self.deny_read()
+                else:
+                    self.begin()
+            elif frame.get('id') == 'deny-read' and 'method' not in frame:
+                self.denied.append(frame['result']['outcome'].get('optionId', 'cancelled'))
+                self.outside = None
+                self.event('tool_call_update', dict(self.read_tool, status='failed', rawOutput='denied'))
                 self.begin()
             elif 'method' not in frame:
                 answer = frame['result']['outcome'].get('optionId', 'cancelled')
@@ -152,6 +176,7 @@ def coding(desk, tmp_path, project_repo):
     (desk.source / 'logic.py').write_bytes(b'return_value = 0\n')
     (desk.source / 'contract.txt').write_bytes(b'Use the right return value.')
     desk.peer = Coder()
+    desk.peer.denied = []
     desk.peer.reply = 'Updated the implementation.'
     desk.peer.ops = [('logic.py', dict(Target='= 0', Replacement='= 17'), 'return_value = 0\n', 'return_value = 17\n')]
     install(desk, tmp_path, 'scoped_write', desk.peer)
@@ -236,7 +261,7 @@ def test_never_allow_overwrite(coding, value):
     assert not (coding.source / 'new.py').exists()
 
 
-@pytest.mark.parametrize('violation', ['read', 'edit', 'mutation'])
+@pytest.mark.parametrize('violation', ['read', 'edit', 'mutation', 'read-soft'])
 def test_reader_cannot_expand_scope_after_valid_read(desk, tmp_path, project_repo, violation):
     from test_acp_scope import dispatch, install
     peer = Reader(json.loads(CAPTURES.read_text())['scope'])
@@ -247,7 +272,9 @@ def test_reader_cannot_expand_scope_after_valid_read(desk, tmp_path, project_rep
     (source / 'rules.txt').write_bytes(b'rules')
     (source / 'private.txt').write_bytes(b'SECRET')
     desk.args.update(source_root=project_repo(source), read_paths=['rules.txt'])
-    assert dispatch(desk)['kanban_outcome'] == 'blocked'
+    # Only a failed out-of-scope read may be retried; it is never staged or granted.
+    expected = 'review' if violation == 'read-soft' else 'blocked'
+    assert dispatch(desk)['kanban_outcome'] == expected
     assert not (peer.stage / 'private.txt').exists()
     assert (source / 'rules.txt').read_bytes() == b'rules'
     assert not desk.prompts and not desk.rig.lifecycle.requests
@@ -328,3 +355,20 @@ def test_duplicate_create_in_one_prompt(coding):
     assert result['kanban_outcome'] == 'blocked'
     assert 'guard:create_exists' in str(result)
     assert coding.peer.decisions == ['allow_once', 'cancelled']
+
+
+def test_denied_out_of_scope_read_then_valid_edit(coding, caplog):
+    from test_acp_scope import dispatch
+
+    coding.peer.outside = 'private-missing.txt'
+    result = dispatch(coding)
+    assert result['kanban_outcome'] == 'review', result.get('error')
+    assert coding.peer.denied == ['reject_once-read'] and coding.peer.decisions == ['allow_once']
+    assert '+return_value = 17' in result['summary'] and 'private-missing' not in result['summary']
+    warnings = [json.loads(r.getMessage()) for r in caplog.records if r.name == 'hermes_teammates.acp_scope']
+    warning, = [w for w in warnings if w['event'] == 'guard_out_of_scope']
+    assert warning == {'event': 'guard_out_of_scope', 'kind': 'read', 'category': 'unstaged_in_workspace',
+                       'status': 'pending', 'single_frame': False, 'staged_count': 2,
+                       'has_read_paths': True, 'retryable': True}
+    assert 'private-missing' not in caplog.text and coding.peer.stage.name not in caplog.text
+    assert not (coding.peer.stage / 'private-missing.txt').exists()
