@@ -362,9 +362,10 @@ def test_roster_selected_board_open_and_waiting_cards(boards):
     assert call(boards, 'teammates_roster')['lane']['open_tasks'] == []
 
 
-def test_board_schemas_are_optional_and_tool_count_stays_eight(plugin):
+def test_board_schemas_are_optional_and_recommend_is_board_independent(plugin):
     from hermes_teammates.teammates_tools import SPECS, schema
-    assert len(SPECS) == 8
+    assert len(SPECS) == 9
+    assert 'board' not in schema('teammates_recommend')['parameters']['properties']
     for name in ('teammate_assign', 'teammate_chain', 'teammate_request_changes', 'teammates_roster'):
         spec = schema(name)
         assert spec['parameters']['properties']['board']['type'] == 'string'

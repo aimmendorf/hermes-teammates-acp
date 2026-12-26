@@ -52,9 +52,9 @@ def lane_hint(config):
     # Lane settings have no length limit; refer to the configured lane when its name would crowd out the guidance.
     lane = repr(config['lane']) if len(repr(config['lane'])) <= 80 else 'the configured lane (see teammates_roster)'
     if config.get('supervised'):
-        return (f'Assign cards to {lane}, not roles. Check teammates_roster. '
-                'Call teammate_* directly in main chat; never use babysitter sessions. '
-                'Use delegate_task for noisy local repo scouting or tests. '
+        return (f'Assign cards to {lane}, not roles. Use teammates_recommend first. '
+                'Call teammate_* directly in main chat; no babysitter sessions. '
+                'Use delegate_task for noisy scouting or tests. '
                 'AGY/Codex automatic: teammate_assign or teammate_request_changes: teammate, board, '
                 'kanban_task, goal, time_limit_seconds, acceptance_check; revision feedback. '
                 'Use source_root for read_paths or writable_paths. Omit edit_plan. '

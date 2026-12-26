@@ -7,7 +7,8 @@ DEFAULTS = {'teammates': {}, 'lane': 'teammates', 'claim_ttl_seconds': 900,
             'max_live_runs': 4, 'followup_context_chars': 8000, 'notify_on_completion': False,
             'roster_file': '', 'trust_notice_routing': False, 'preview_root': ''}
 ROSTER_FILE = '_roster_file'  # read() -> parse(): the file the roster came from, and any problem reading it
-FIELDS = {'description', 'instructions', 'toolsets', 'model', 'route', 'reasoning_effort', 'access'}
+CAPABILITIES = ('write_small', 'write_agentic', 'review_blind', 'architect', 'debug', 'research_public')
+FIELDS = {'description', 'instructions', 'toolsets', 'model', 'route', 'reasoning_effort', 'access', 'capabilities'}
 ACCESS = ('read_only', 'web_only', 'scoped_write', 'public_only')
 BIFROST_ROUTES = ('bifrost-local', 'bifrost-free')
 # One admission flag and exactly one supervised handle per route/access pair.
@@ -184,6 +185,13 @@ def parse(raw):
                 errors.append(f'{name}.access: expected one of {ACCESS}')
             else:
                 teammate['access'] = values['access']
+        if 'capabilities' in values:
+            tags = values['capabilities']
+            if (isinstance(tags, list) and all(tag in CAPABILITIES for tag in tags)
+                    and len(set(tags)) == len(tags)):
+                teammate['capabilities'] = list(tags)
+            else:
+                errors.append(f'{name}.capabilities: expected a list of distinct values from {CAPABILITIES}')
         toolsets = values.get('toolsets')
         if toolsets is None or (isinstance(toolsets, list) and 0 < len(toolsets) <= MAX_TOOLSETS and
                                all(isinstance(t, str) and TOOLSET.fullmatch(t.strip()) for t in toolsets)):

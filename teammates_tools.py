@@ -2,6 +2,7 @@
 import json
 
 from .route_policy import preview_assignment
+from .teammates_config import CAPABILITIES
 from .teammates_host import current_session_id
 from .teammates_service import RELAY_INSTRUCTION, error
 
@@ -35,6 +36,20 @@ _CONSENT = {
 }
 
 SPECS = {
+    'teammates_recommend': (
+        'Rank standing roles by capability, local quota and run statistics without launching. '
+        'For blind review pass the writer identity to exclude its model family. Ranking is not consent.',
+        {'capability': _p('string', 'Required task capability.', enum=list(CAPABILITIES)),
+         'writer_teammate': _p('string', 'Roster name of the writer.', minLength=1),
+         'writer_model': _p('string', 'Model used to write the change.', minLength=1),
+         'writer_family': _p('string', 'Writer model family.', minLength=1),
+         'payload_bytes': _p('integer', 'Complete staged prompt size in bytes.', minimum=0),
+         'context_chars': _p('integer', 'Length of AGY context.', minimum=0),
+         'file_count': _p('integer', 'Agentic writes above three files require interactive tools.', minimum=0),
+         'reserve_floor_pct': _p('number', 'Exclude paid roles at or below this percent.',
+                                 minimum=0, maximum=90, default=10),
+         'top_k': _p('integer', 'Maximum recommendations.', minimum=1, maximum=10, default=3)},
+        ['capability']),
     'teammates_roster': (
         "List the operator-defined teammates you can delegate to (name, description, toolsets), this conversation's "
         "recent teammate runs, open cards on the Kanban teammates lane, and which optional features this Hermes "
@@ -144,6 +159,7 @@ SPECS = {
 # Hermes catalogs only the first sentence (at most 60 characters). Keep the
 # conditional bridge flow there, and a valid single-call envelope in the schema.
 _BRIDGE_EXAMPLES = {
+    'teammates_recommend': ('Rank teammates', {'capability': 'write_small'}),
     'teammates_roster': ('List roster', {}),
     'teammate_assign': ('Assign a goal', {'teammate': 'reviewer', 'goal': 'Review the requested diff.'}),
     'teammate_request_changes': ('Request changes', {'kanban_task': 'CARD_ID', 'feedback': 'Address the review feedback.'}),
@@ -190,7 +206,9 @@ def handler(name, get_service):
             service, session_id = get_service(), current_session_id(kwargs)
             board = {'board': args['board']} if args.get('board') is not None else {}
             scope = {'source_root', 'read_paths'}
-            if (args.keys() & {'fork_from_run_id', 'fresh_session'} or args.keys() & (_CONSENT.keys() - scope)
+            if name == 'teammates_recommend':
+                value = service.recommend(args)
+            elif (args.keys() & {'fork_from_run_id', 'fresh_session'} or args.keys() & (_CONSENT.keys() - scope)
                     or (args.keys() & scope and not (name == 'teammate_assign' and args.get('preview') is True))):
                 value = service.consent.request(name, session_id, args)
             elif name != 'teammate_assign' and 'preview' in args:
@@ -237,7 +255,9 @@ def handler(name, get_service):
 def _quota_text(info):
     if not isinstance(info, dict):
         return 'unknown'
-    parts = [f"{window} {info[window]['effective_pct']:.4g}%" for window in ('5h', 'weekly') if window in info]
+    parts = [f"{window} {info[window]['effective_pct']:.4g}%" for window in ('5h', 'weekly', 'monthly') if window in info]
+    if info.get('source') == 'cooldown' or info.get('binding') == 'exhausted' or info.get('error'):
+        parts.append('unavailable')
     if 'gateway' in info:
         parts.append('gateway ' + info['gateway'])
     if 'llama_swap' in info:

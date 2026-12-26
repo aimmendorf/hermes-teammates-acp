@@ -14,6 +14,26 @@ def _ctx(**extra):
                            register_command=lambda *args, **kwargs: None, **extra)
 
 
+def test_recommend_registration_and_examples(plugin):
+    import yaml
+    ctx = _ctx()
+    tools = {}
+    ctx.register_tool = lambda **kw: tools.update({kw['name']: kw['schema']})
+    plugin.register(ctx)
+    name = 'teammates_recommend'
+    assert name in yaml.safe_load((PLUGIN_ROOT / 'plugin.yaml').read_text())['provides_tools']
+    params = tools[name]['parameters']
+    assert params['required'] == ['capability']
+    props = params['properties']
+    assert props['top_k']['default'] == 3 and props['reserve_floor_pct']['default'] == 10
+    assert set(props['capability']['enum']) == {'write_small', 'write_agentic', 'review_blind',
+                                              'architect', 'debug', 'research_public'}
+    for path in (SKILL, SKILL.parent / 'references/chains-and-routing.md'):
+        text = path.read_text(encoding='utf-8')
+        assert 'teammates_recommend(capability=' in text
+        assert 'routine' in text and 'authorized' in text
+
+
 def test_both_skills_register_report_first(plugin):
     calls = []
     plugin.register(_ctx(register_skill=lambda *args, **kwargs: calls.append((args, kwargs))))
@@ -52,6 +72,9 @@ def test_skill_names_only_real_tools_codes_and_fields(plugin):
     hermes = {'delegate_task', 'kanban_complete', 'kanban_unblock', 'push_completion', 'kanban_outcome', 'timed_out',
               'allow_gateway_injection'}
     words = set(re.findall(r'`([a-z]+(?:_[a-z]+)+)`', text)) - tools - arguments - hermes - {'reasoning_effort'}
+    capabilities = set(specs['teammates_recommend'][1]['capability']['enum'])
+    assert set(re.findall(r'capability="([a-z_]+)"', text)) <= capabilities
+    words -= capabilities
     assert words and words <= returned, words - returned
     # Arguments the skill passes exist on the tool it passes them to.
     for tool, args in re.findall(r'`(teammates?_[a-z_]+)\(([^)]*)\)', text):

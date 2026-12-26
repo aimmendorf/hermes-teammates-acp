@@ -18,7 +18,7 @@ from uuid import uuid4
 from .acp_lifecycle import SUPERVISED, AcpHandle, AcpLifecycle
 from .context_review import ContextReview, automatic_context
 from .quota_snapshot import quota_for, read_snapshot
-from .teammates_config import canonical_lane, parse
+from .teammates_config import CAPABILITIES, canonical_lane, parse
 from .teammates_host import BoardMissing
 from .teammates_store import INSTANCE_ID
 
@@ -1320,6 +1320,30 @@ class TeammatesService:
                     with self.store_factory() as store:
                         store.update_if(run_id, 'running', stop_requested_at=None, stop_reason=None)
         return dict(value, ok=bool(value.get('accepted')))
+
+    @safe
+    def recommend(self, args):
+        from datetime import datetime, timezone
+        from .capability_router import recommend
+
+        writers = {'writer_teammate', 'writer_model', 'writer_family'}
+        sizes = {'payload_bytes', 'context_chars', 'file_count'}
+        limit, floor = args.get('top_k', 3), args.get('reserve_floor_pct', 10)
+        if (args.keys() - writers - sizes - {'capability', 'top_k', 'reserve_floor_pct'}
+                or args.get('capability') not in CAPABILITIES
+                or any(not isinstance(args[k], str) or not args[k].strip() for k in writers & args.keys())
+                or any(type(args[k]) is not int or args[k] < 0 for k in sizes & args.keys())
+                or type(limit) is not int or not 1 <= limit <= 10
+                or type(floor) not in (int, float) or not 0 <= floor <= 90):
+            return error('invalid_recommendation', 'Check capability, writer hints, sizes, reserve and top_k.')
+        config = parse(self.config_reader())
+        now = datetime.fromtimestamp(self.clock(), timezone.utc)
+        with self.store_factory() as store:
+            metrics = store.role_metrics()
+        try:
+            return recommend(config, read_snapshot(now=now), metrics, now=now, **args)
+        except ValueError as exc:
+            return error('invalid_recommendation', str(exc))
 
     @safe
     def roster(self, session_id, include_runs=True, teammate=None, *, status=_ROSTER_UNSET, search=_ROSTER_UNSET,

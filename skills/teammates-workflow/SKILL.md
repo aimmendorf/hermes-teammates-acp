@@ -11,12 +11,11 @@ budgets or permissions.
 
 ## 1. Teammates vs. `delegate_task`
 
-- Use a **teammate** for standing roles (writer, reviewer, debugger, researcher); call `teammates_roster` first
-  only if unsure who exists (an invalid teammate refuses to launch — tell the operator rather than retrying).
-- **Role triggers:** non-trivial staged patch from developer_routine or developer_complex → reviewer blind review
-  (`changes.diff` + criteria in `context`); controller-written code → reviewer_backup (`source_root` + `read_paths`);
-  unknown failure/stack trace → debugger then `teammate_assign` with `fork_from_run_id` into developer_complex;
-  multi-page public docs lookup → researcher with public brief only.
+- Before assigning standing roles, call `teammates_recommend(capability="write_small")` with the actual capability
+  to balance supply and observed efficiency. Check `teammates_roster` for permissions. For `review_blind`, pass
+  `writer_teammate` or `writer_model` and stage the diff and criteria. For public research send only a public brief.
+- Don't interrupt for routine retries or fallbacks to healthy recommendations in an authorized pool. Get operator
+  approval for interactive-only confirmation roles, scope beyond approved paths and final Review promotion.
 - **Controller split:** call `teammate_assign`, `teammate_wait`, `teammate_check` and `teammate_request_changes`
   directly from the main project chat (no babysitter sessions). Reserve `delegate_task` for noisy local scouting,
   isolated `git apply` replay, builds/tests, or executable blind checks.
@@ -27,7 +26,7 @@ budgets or permissions.
   (180-300s read-only/1–3 files; 480-600s for 4+ files; max 900s) and `acceptance_check`. Prefer 1-4 files in
   `writable_paths` per card (each under 1 MiB) and stage every referenced file in `read_paths` or `context`
   (`context` up to 64,000 characters). AGY refuses out-of-scope reads: a freeform turn tolerates at most 5 out-of-scope read attempts, each of which must fail; a completed out-of-scope read, an out-of-scope edit or any miss in a fixed `edit_plan` fails the turn immediately. Codex requests fit 384 KiB, Bifrost 128 KiB. Check `changes.diff` and `staged/` independently; never silently
-  retry, switch providers or promote edits.
+  expand scope or promote edits.
 - **Tool flow:**
   1. `teammate_assign(teammate, goal, context?)` returns a `run_id` immediately; add `wait_seconds` (up to 300)
      when waiting on one run now.

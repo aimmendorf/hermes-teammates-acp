@@ -5,6 +5,53 @@ import os
 import pytest
 
 
+def test_recommend_from_ledger(rig, monkeypatch, tmp_path):
+    import sqlite3
+    from hermes_teammates.teammates_tools import handler
+
+    monkeypatch.setenv('PROVIDER_ROUTER_LATEST_SNAPSHOT', str(tmp_path / 'missing'))
+    rig.raw['teammates'] = {'researcher': dict(route='agy-acp', model='gemini-test',
+                                              access='read_only', reasoning_effort='medium',
+                                              capabilities=['debug'])}
+    with rig.store() as store:
+        for i, (status, tokens) in enumerate([('succeeded', 40000), ('succeeded', 60000),
+                                              ('failed', 1), ('running', 9), ('succeeded', 0)]):
+            store.insert(dict(run_id=str(i), teammate='researcher', owner_session_id='owner',
+                              goal='private', status=status, instance_id='test', pid=1, created_at=i,
+                              requested_route='agy-acp', model='gemini-test', tokens_total=tokens))
+        allowed = {'teammate', 'requested_route', 'provider', 'model', 'status', 'tokens_total', 'created_at'}
+        store.conn.set_authorizer(lambda action, table, column, *_: sqlite3.SQLITE_DENY
+                                  if action == sqlite3.SQLITE_READ and column not in allowed else sqlite3.SQLITE_OK)
+        assert store.role_metrics(since=1) == {('researcher', 'agy-acp', 'gemini-test'):
+                                               dict(total=3, succeeded=2, median_tokens=60000)}
+    call = handler('teammates_recommend', lambda: rig.service)
+    response = call({'capability': 'debug'}, session_id='owner')
+    assert 'private' not in response
+    result = json.loads(response)
+    assert result['ok'] and result['recommended']['quota_unknown']
+    stats = result['recommended']['breakdown']
+    assert stats['median_tokens'] == 50000 and stats['pass_rate'] == 7 / 9
+    assert not rig.lifecycle.requests
+
+
+@pytest.mark.parametrize('args', [{'capability': 'other'}, {'payload_bytes': True}, {'file_count': -1},
+                                  {'context_chars': 0.5}, {'top_k': 11}, {'reserve_floor_pct': float('nan')},
+                                  {'writer_family': ''}, {'read_paths': ['private']}])
+def test_recommend_invalid_args(rig, args):
+    from hermes_teammates.teammates_tools import handler
+    call = handler('teammates_recommend', lambda: rig.service)
+    result = json.loads(call(dict({'capability': 'debug'}, **args), session_id='owner'))
+    assert result['error'] == 'invalid_recommendation'
+    assert not rig.lifecycle.requests
+
+
+@pytest.mark.parametrize('tags', ['debug', ['debug', 'debug'], ['bogus'], [None], None])
+def test_invalid_capability_list(rig, tags):
+    from hermes_teammates.teammates_config import parse
+    rig.raw['teammates']['worker']['capabilities'] = tags
+    assert 'worker' in parse(rig.raw)['invalid_teammates']
+
+
 @pytest.fixture
 def preview(rig, tmp_path):
     from hermes_teammates.teammates_tools import handler

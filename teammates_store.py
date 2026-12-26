@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import threading
 import time
+from statistics import median
 from uuid import uuid4
 
 INSTANCE_ID = sys.__dict__.setdefault('_hermes_teammates_instance_id', uuid4().hex)
@@ -134,6 +135,25 @@ class Store:
                 return False
             self.insert(row)
         return True
+
+    def role_metrics(self, since=0):
+        """Profile aggregates only; omit pending, cancelled and indeterminate runs."""
+        rows = self.conn.execute('''
+            SELECT teammate, coalesce(requested_route, provider), model, status, tokens_total
+            FROM runs WHERE created_at >= ? AND status IN ('succeeded', 'failed', 'interrupted')
+        ''', (since,))
+        groups = {}
+        for name, route, model, status, tokens in rows:
+            stats = groups.setdefault((name, route, model), dict(total=0, succeeded=0, receipts=[]))
+            stats['total'] += 1
+            if status == 'succeeded':
+                stats['succeeded'] += 1
+                if type(tokens) is int and tokens > 0:
+                    stats['receipts'].append(tokens)
+        for stats in groups.values():
+            receipts = stats.pop('receipts')
+            stats['median_tokens'] = median(receipts) if receipts else None
+        return groups
 
     def get(self, run_id, owner_session_id):
         row = self.conn.execute('SELECT * FROM runs WHERE run_id=? AND owner_session_id=?',

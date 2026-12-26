@@ -25,25 +25,58 @@ def _token(value):
     return isinstance(value, str) and re.fullmatch(r'[a-zA-Z0-9_./:+-]{1,128}', value)
 
 
+def _token_list(value):
+    return (isinstance(value, list) and len(value) <= 32
+            and all(isinstance(item, str) and re.fullmatch(r'[a-zA-Z0-9_./:@+-]{1,128}', item) for item in value))
+
+
+def _utc_or_none(value):
+    if not isinstance(value, str) or not value.endswith(('Z', '+00:00', '-00:00')):
+        return None
+    try:
+        _timestamp(value)
+    except (ValueError, OverflowError):
+        return None
+    return value
+
+
+def _percentage(value):
+    return type(value) in (int, float) and 0 <= value <= 100
+
+
 def _paid(data):
     result = {}
-    for key in (GEMINI, PARTNERS, CODEX):
-        group = _object(data.get(key))
-        if group.get('error'):
+    windows = ('5h', 'weekly', 'monthly')
+    for key, value in data.items():
+        if not (re.fullmatch(r'[a-zA-Z0-9_./:+ -]{1,128}', key) and key.strip()):
             continue
-        windows = ('weekly',) if key == CODEX else ('5h', 'weekly')
-        buckets = {}
-        for window in windows:
-            bucket = _object(_object(group.get('buckets')).get(window))
-            pct, reset = bucket.get('effective_pct'), bucket.get('reset_utc')
-            if type(pct) not in (int, float) or not 0 <= pct <= 100:
-                continue
-            if reset is not None:
-                _timestamp(reset)
-            buckets[window] = {'effective_pct': pct, 'reset_utc': reset}
+        if not isinstance(value, dict):
+            continue
+        group = value
         binding = group.get('binding')
-        if buckets and (binding is None or binding in windows):
-            result[key] = dict(binding=binding, **buckets)
+        pool = {
+            'source': group['source'] if _token(group.get('source')) else None,
+            'error': group['error'] if _token(group.get('error')) else None,
+            'retry_after_utc': _utc_or_none(group.get('retry_after_utc')),
+            'binding': binding if binding in (*windows, 'exhausted') else None,
+        }
+        buckets = _object(group.get('buckets'))
+        for window in windows:
+            bucket = _object(buckets.get(window))
+            effective = bucket.get('effective_pct')
+            if not _percentage(effective):
+                continue
+            item = {'effective_pct': effective, 'reset_utc': _utc_or_none(bucket.get('reset_utc')),
+                    'phantom_pct': 0.0}
+            remaining = bucket.get('remaining_pct')
+            if _percentage(remaining):
+                item['remaining_pct'] = remaining
+                item['phantom_pct'] = round(max(0.0, remaining - effective), 4)
+            pool[window] = item
+        phantom = group.get('phantom_5h_pct')
+        pool['phantom_5h_pct'] = (phantom if _percentage(phantom)
+                                  else pool.get('5h', {}).get('phantom_pct', 0.0))
+        result[key] = pool
     return result
 
 
@@ -55,13 +88,22 @@ def _summary(data, age):
     result = {'age_seconds': max(0, int(age)), 'stale': False, 'paid': _paid(_object(data.get('paid')))}
     if _token(gateway.get('status')):
         result['gateway'] = gateway['status']
-    models = swap.get('loaded_models')
-    if (_token(swap.get('status')) and type(swap.get('paused')) is bool
-            and isinstance(models, list) and len(models) <= 32 and all(_token(m) for m in models)):
-        result['llama_swap'] = {'status': swap['status'], 'paused': swap['paused'], 'loaded_models': models}
+    if type(swap.get('paused')) is bool:
+        models = swap.get('loaded_models')
+        local = {'status': swap['status'] if _token(swap.get('status')) else 'unknown', 'paused': swap['paused'],
+                 'loaded_models': models if _token_list(models) else []}
+        if _token_list(swap.get('configured_models')):
+            local['configured_models'] = swap['configured_models']
+        result['llama_swap'] = local
     limit, duration = free.get('request_max_limit'), free.get('request_reset_duration')
     if type(limit) is int and 0 <= limit <= 2**63 - 1 and _token(duration):
-        result['free-cloud'] = {'request_max_limit': limit, 'request_reset_duration': duration}
+        cloud = {'request_max_limit': limit, 'request_reset_duration': duration}
+        for aliases in (routes.get('free_aliases'), free.get('free_aliases')):
+            if _token_list(aliases) or (isinstance(aliases, dict) and len(aliases) <= 32
+                                        and all(_token(k) and _token_list(v) for k, v in aliases.items())):
+                cloud['free_aliases'] = aliases
+                break
+        result['free-cloud'] = cloud
     return result
 
 
@@ -95,13 +137,14 @@ def quota_for(snapshot, route, model):
         return 'unknown'
     info = None
     if route == 'agy-acp' and isinstance(model, str):
-        prefix = model.lower()
+        prefix = re.split(r'[/\\]+', model.strip().lower())[-1]
         if prefix.startswith('gemini'):
             info = snapshot['paid'].get(GEMINI)
-        elif prefix.startswith(('claude', 'gpt')):
+        elif (prefix.startswith(('claude', 'gpt', 'chatgpt', 'codex', 'sonnet', 'opus', 'haiku'))
+              or re.match(r'o\d+', prefix)):
             info = snapshot['paid'].get(PARTNERS)
-    elif route == CODEX:
-        info = snapshot['paid'].get(CODEX)
+    elif route in (CODEX, 'google-ai-ultra', 'anthropic'):
+        info = snapshot['paid'].get(route)
     elif route in ('bifrost-local', 'bifrost-free') and 'gateway' in snapshot:
         key = 'llama_swap' if route == 'bifrost-local' else 'free-cloud'
         if key in snapshot:

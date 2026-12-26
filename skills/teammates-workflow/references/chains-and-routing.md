@@ -1,5 +1,19 @@
 # Kanban Card Chains, Model/Route Compatibility & Push Notices
 
+## Pick by capability
+
+Before assigning a standing role, call `teammates_recommend(capability="review_blind", writer_teammate="writer")`
+with the actual capability and writer identity (or `writer_model` for controller edits). Blind review excludes
+the writer's model family. Use `write_small` for focused edits, `write_agentic` for complex edits (pass `file_count`;
+above three files requires interactive AGY), `debug` for investigation, `architect` for design and `research_public`
+for public briefs. Include `payload_bytes` for bounded prompts and `context_chars` for AGY when known.
+
+Optional roster `capabilities` replace inferred specialties, never access checks. Ranking balances reset pace,
+expiring capacity, success rate and token efficiency. Check `excluded` and `quota_unknown`: missing or stale
+data isn't proof of health. Don't interrupt for routine retries or fallbacks to a healthy recommended role within
+the authorized pool. Require operator approval for interactive-only confirmation roles, expansion beyond approved
+paths and final Review promotion. A recommendation grants no permissions.
+
 ## A Chain of Kanban Cards
 
 1. `teammate_chain(steps=[{title, teammate, body?}, ...])` creates 1-8 linked cards in the teammates lane.
