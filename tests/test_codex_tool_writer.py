@@ -88,12 +88,18 @@ def test_staged_tool_review(tools):
         assert body['stream'] and body['store'] is False and 'previous_response_id' not in body
         assert all(t['type'] == 'function' for t in body['tools'])
         assert 'UNLISTED' not in str(body) and str(tools.source) not in str(body)
-    assert {t['name'] for t in first['tools']} == {'view_file', 'edit_file', 'write_file'}
-    assert 'write_file' not in {t['name'] for t in last['tools']}
+    assert {t['name'] for t in first['tools']} == {'view_file', 'search_file', 'edit_file', 'write_file'}
+    assert first['tools'] == second['tools'] == last['tools']
+    key = first['prompt_cache_key']
+    assert key.isascii() and 0 < len(key) <= 64
+    assert all(body['prompt_cache_key'] == key for body in tools.requests)
     brief = json.loads(first['input'][0]['content'])
     assert 'files' not in brief and brief['new_paths'] == [CREATE['path']]
+    assert brief['file_manifest'] == {p: dict(lines=len(tools.saved[p].splitlines()), bytes=len(tools.saved[p]))
+                                      for p in ('spec.txt', 'src.py')}
     assert 'expected result' not in str(first)
     page, src = outputs(second)
+    assert page['total_lines'] == 8000
     assert page['content'].startswith('expected result') and len(page['content'].encode()) <= 32768
     assert page['next_line'] <= 401 and src['content'] == tools.saved['src.py'].decode()
     assert last['input'][:len(second['input'])] == second['input']
@@ -105,6 +111,39 @@ def test_staged_tool_review(tools):
     assert (bundle / 'staged' / CREATE['path']).read_bytes() == CREATE['content'].encode()
     assert not (bundle / 'staged/spec.txt').exists() and 'Updated result.' in row['summary']
     # The shared writer fixture also checks every live file and the absent directory on teardown.
+
+
+def test_search_file(tools):
+    data = ('a.b\nAxB\na.b\n' + ('界' * 300 + '\n') * 60).encode()
+    tools.saved['spec.txt'] = data
+    (tools.source / 'spec.txt').write_bytes(data)
+
+    def search(query, **options):
+        return call('search_file', path='spec.txt', query=query, **options)
+
+    tools.turns = [[search('a.b'), search('^a.b$', regex=True, case_sensitive=False, start_line=2, end_line=3,
+                                         max_matches=1), search('界', max_matches=50), search('.', regex=True),
+                    search('[', regex=True), search(''), search('x' * 257), search('a', max_matches=True)],
+                   [edit()], [DONE]]
+    assert dispatch(tools)['status'] == 'succeeded'
+    literal, pattern, wide, default, *errors = outputs(tools.requests[1])
+    assert literal == dict(matches=[dict(line=i, text='a.b') for i in (1, 3)], total_matches=2,
+                           truncated=False, total_lines=63)
+    assert pattern == dict(matches=[dict(line=2, text='AxB')], total_matches=2, truncated=True, total_lines=63)
+    assert wide['total_matches'] == 60 and wide['truncated'] and wide['matches']
+    assert len(json.dumps(wide['matches'], ensure_ascii=False).encode()) <= 16384
+    assert all(len(row['text']) <= 240 for row in wide['matches'])
+    assert default['total_matches'] == 63 and len(default['matches']) <= 30
+    assert all('error' in result for result in errors)
+
+
+def test_search_denials_share_view_budget(tools):
+    bad = [dict(path='../src.py'), dict(path=CREATE['path']), dict(start_line=True), dict(end_line=9999),
+           dict(start_line=2, end_line=1)]
+    tools.turns = [[call('search_file', **dict({'path': 'src.py', 'query': 'x'}, **args)) for args in bad],
+                   [view('unlisted')], [DONE]]
+    assert dispatch(tools)['status'] == 'failed' and len(tools.requests) == 2
+    assert all('error' in result for result in outputs(tools.requests[1]))
 
 
 def test_multibyte_read_bound(tools):
@@ -149,10 +188,10 @@ def test_loop_refusals(tools, case):
         tools.turns = [[view('unlisted')] * 5, [view(), view('unlisted')], [DONE]]
         expected = 2
     elif case == 'turns':
-        tools.turns = [[view()]] * 17
-        expected = 16
+        tools.turns = [[view()]] * 25
+        expected = 24
     elif case == 'calls':
-        tools.turns = [[view()] * 48, [view()], [DONE]]
+        tools.turns = [[view()] * 64, [view()], [DONE]]
         expected = 2
     elif case == 'usage':
         tools.usage['total_tokens'] += 1

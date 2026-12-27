@@ -43,9 +43,10 @@ The ceiling is 900s. Repeat `teammate_wait` in 300s chunks while the run is pend
   without errors, exhaustion or active cooldown. Choose another route if unavailable.
 - **Codex `staged_tool_writer`:** opt into this mode alone for `openai-codex` with `scoped_write`,
   a pinned model, no toolsets or reasoning effort. Up to 64 files (1 MiB each) are staged, not sent
-  in one prompt. Only `view_file`, exact `edit_file` and `write_file` for declared new files are
-  available. No shell or network. The sixth denied read or any unauthorized write aborts the run.
-  Limits: 16 model turns, 48 tool calls and the assignment deadline. Review the bundle before applying.
+  in one prompt. Use `file_manifest` and `search_file` to locate targets before `view_file`.
+  Use `edit_file` for exact replacements and `write_file` only for declared new files. No shell or network.
+  The sixth denied read or any unauthorized write aborts the run. Limits: 24 model turns, 64 tool calls
+  and the assignment deadline. Review the bundle before applying.
 - **AGY read-only roles:** supply `source_root` and explicit `read_paths` to read only those staged
   copies. Without files, send a self-contained brief. No commands or test execution.
   Both private AGY modes allow `context` excerpts (up to 64,000 characters). Restate scope on every revision.

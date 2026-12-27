@@ -195,6 +195,25 @@ def test_reader_isolates_each_writer_source(route_call, source, capability, read
     assert result['recommended']['family'] == 'claude'
 
 
+@pytest.mark.parametrize('capability', ['review_blind', 'test_design'])
+def test_family_fallback(route_call, capability):
+    roster = {'a': role(), 'b': role(), 'cross': role('gpt-5', CODEX)}
+    opts = dict(capability=capability, writer_family='gemini', top_k=1)
+    strict = route_call(roster, **opts)
+    assert strict['same_family_fallback'] is False and reasons(strict)['a'] == 'same_family_as_writer'
+    opts['allow_same_family_fallback'] = True
+    result = route_call(roster, **opts)
+    assert names(result) == ['cross'] and result['same_family_fallback'] is False
+    result = route_call(roster, snap=snapshot({CODEX: pool(10)}), **opts)
+    assert names(result) == ['a'] and reasons(result) == {'cross': 'reserve_floor'}
+    assert result['same_family_fallback'] is True and result['recommended']['same_family_fallback'] is True
+    for gate, quota in [('cooldown', pool(source='cooldown')), ('retry_after', pool(retry_after_utc=stamp(60))),
+                        ('reserve_floor', pool(5))]:
+        result = route_call(roster, snap=snapshot({CODEX: pool(10), GEMINI: quota}), **opts)
+        assert not result['ranked'] and result['same_family_fallback'] is False
+        assert reasons(result) == {'a': gate, 'b': gate, 'cross': 'reserve_floor'}
+
+
 def test_writer_hints_only_affect_blind_review_and_test_design(route_call):
     roster = {'dev': writer('claude-opus-4'), 'a': role('claude-sonnet'),
               'b': role('openai/o3-mini'), 'c': role('gemini-3'), 'd': role('qwen3')}
@@ -393,7 +412,7 @@ def test_determinism_top_k_public_shape_and_no_io(desk, monkeypatch):
     assert result == again
     assert (config, snap, metrics) == before
     assert set(result) == {'ok', 'capability', 'snapshot_age_seconds', 'snapshot_stale',
-                           'recommended', 'ranked', 'excluded'}
+                           'recommended', 'ranked', 'excluded', 'same_family_fallback'}
     assert result['ok'] and result['capability'] == 'review_blind'
     assert names(result) == ['a', 'b', 'm']
     assert list(reasons(result)) == ['a_writer', 'z_writer']

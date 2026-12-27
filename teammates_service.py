@@ -1329,7 +1329,8 @@ class TeammatesService:
         writers = {'writer_teammate', 'writer_model', 'writer_family'}
         sizes = {'payload_bytes', 'context_chars', 'file_count'}
         limit, floor = args.get('top_k', 3), args.get('reserve_floor_pct', 10)
-        if (args.keys() - writers - sizes - {'capability', 'top_k', 'reserve_floor_pct'}
+        if (args.keys() - writers - sizes - {'capability', 'top_k', 'reserve_floor_pct', 'allow_same_family_fallback'}
+                or type(args.get('allow_same_family_fallback', False)) is not bool
                 or args.get('capability') not in CAPABILITIES
                 or any(not isinstance(args[k], str) or not args[k].strip() for k in writers & args.keys())
                 or any(type(args[k]) is not int or args[k] < 0 for k in sizes & args.keys())

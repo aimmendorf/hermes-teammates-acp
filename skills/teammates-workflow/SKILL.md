@@ -15,7 +15,8 @@ budgets or permissions.
   to balance supply and observed efficiency. Check `teammates_roster` for permissions.
   Use review_blind for independent review of the staged diff against the criteria, or test_design for read-only
   test planning. For either, pass `writer_teammate`, `writer_model` or `writer_family` when known to exclude
-  the writer's model family. For public research send only a public brief.
+  the writer's model family by default. Set `allow_same_family_fallback=True` to allow that family only
+  if no other family qualifies. Check `result["same_family_fallback"]` before assigning. For public research send only a public brief.
 - Don't interrupt for routine retries or fallbacks to healthy recommendations in an authorized pool. Get operator
   approval for interactive-only confirmation roles, scope beyond approved paths and final Review promotion.
 - **Controller split:** call `teammate_assign`, `teammate_wait`, `teammate_check` and `teammate_request_changes`

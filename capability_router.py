@@ -186,17 +186,18 @@ def _breakdown(observations, pace, bonus):
 
 def recommend(config, snapshot, metrics, *, now, capability, writer_teammate=None,
               writer_model=None, writer_family=None, payload_bytes=None, context_chars=None,
-              file_count=None, reserve_floor_pct=10, top_k=3):
+              file_count=None, reserve_floor_pct=10, top_k=3, allow_same_family_fallback=False):
     """Rank eligible teammates without consulting a clock, provider, store or runner."""
     if config.get('global_config_errors'):
         return dict(ok=False, error='config_error', message='; '.join(config['global_config_errors']),
-                    recommended=None, ranked=[], excluded=[])
+                    recommended=None, ranked=[], excluded=[], same_family_fallback=False)
     roles = config['teammates']
     invalid = config.get('invalid_teammates', {})
     writers = set()
     if capability in ('review_blind', 'test_design'):
         writers = _writer_families(roles, invalid, writer_teammate, writer_model, writer_family)
-    ranked, excluded = [], []
+    blocked_families = set() if allow_same_family_fallback is True else writers
+    eligible, fallback, excluded = [], [], []
     for name in sorted(roles.keys() | invalid.keys()):
         role = roles.get(name, {})
         route, model = role.get('route'), role.get('model')
@@ -205,7 +206,7 @@ def recommend(config, snapshot, metrics, *, now, capability, writer_teammate=Non
             excluded.append(dict(identity, reason='invalid_role'))
             continue
         family = _family(model, route)
-        reason = _eligibility(name, role, capability, family, writers,
+        reason = _eligibility(name, role, capability, family, blocked_families,
                               payload_bytes, context_chars, file_count)
         if reason:
             excluded.append(dict(identity, reason=reason))
@@ -215,6 +216,17 @@ def recommend(config, snapshot, metrics, *, now, capability, writer_teammate=Non
         if reason:
             excluded.append(dict(identity, reason=reason))
             continue
+        pool = fallback if family in writers else eligible
+        pool.append((identity, family, quota))
+
+    if eligible and fallback:
+        excluded.extend(dict(identity, reason='same_family_as_writer') for identity, _, _ in fallback)
+        excluded.sort(key=lambda row: row['teammate'])
+
+    ranked = []
+    for identity, family, quota in eligible or fallback:
+        name, route, model = identity['teammate'], identity['route'], identity['model']
+        role = roles[name]
         pace, bonus, unknown = _quota_factors(route, quota, now)
         observations = metrics.get((name, route, model), {})
         breakdown = _breakdown(observations, pace, bonus)
@@ -225,7 +237,11 @@ def recommend(config, snapshot, metrics, *, now, capability, writer_teammate=Non
 
     ranked.sort(key=lambda row: (-row['score'], row['teammate']))
     ranked = ranked[:top_k]
-    return dict(ok=True, capability=capability,
+    used_fallback = not eligible and bool(ranked)
+    if used_fallback:
+        for row in ranked:
+            row['same_family_fallback'] = True
+    return dict(ok=True, capability=capability, same_family_fallback=used_fallback,
                 snapshot_age_seconds=snapshot.get('age_seconds') if snapshot else None,
                 snapshot_stale=not snapshot or bool(snapshot.get('stale')),
                 recommended=ranked[0] if ranked else None, ranked=ranked, excluded=excluded)

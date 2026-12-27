@@ -5,7 +5,9 @@
 Before assigning a standing role, call `teammates_recommend(capability="review_blind", writer_teammate="writer")`
 with the actual capability. By default, read-only names starting with reviewer specialize in review_blind and
 those starting with tester specialize in test_design (test plans and edge cases). General readers can do both.
-Both exclude the writer's model family only when you supply `writer_teammate`, `writer_model` or `writer_family`.
+Both exclude the writer's model family by default when you supply `writer_teammate`, `writer_model` or `writer_family`.
+Set `allow_same_family_fallback=True` to rank eligible members of that family only if no other family passes all gates.
+When used, `same_family_fallback` is true on the result and each ranked row.
 Use write_small for focused edits, write_agentic for complex edits (pass `file_count`; above three files requires
 interactive AGY), debug for investigation, architect for design and research_public for public briefs. Include `payload_bytes` for bounded prompts and `context_chars` for AGY when known.
 

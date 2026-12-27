@@ -34,7 +34,19 @@ def test_recommend_from_ledger(rig, monkeypatch, tmp_path):
     assert not rig.lifecycle.requests
 
 
+def test_recommend_opt_in(rig):
+    from hermes_teammates.teammates_tools import handler
+    rig.raw['teammates'] = {'reviewer': dict(route='agy-acp', model='gemini-test', access='read_only')}
+    call = handler('teammates_recommend', lambda: rig.service)
+    for flag in (False, True):
+        result = json.loads(call(dict(capability='review_blind', writer_model='gemini-test',
+                                      allow_same_family_fallback=flag), session_id='owner'))
+        assert result['same_family_fallback'] is flag and bool(result['ranked']) is flag
+    assert not rig.lifecycle.requests
+
+
 @pytest.mark.parametrize('args', [{'capability': 'other'}, {'payload_bytes': True}, {'file_count': -1},
+                                  {'allow_same_family_fallback': 1}, {'allow_same_family_fallback': None},
                                   {'context_chars': 0.5}, {'top_k': 11}, {'reserve_floor_pct': float('nan')},
                                   {'writer_family': ''}, {'read_paths': ['private']}])
 def test_recommend_invalid_args(rig, args):

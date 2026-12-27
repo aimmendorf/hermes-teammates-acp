@@ -43,6 +43,8 @@ SPECS = {
          'writer_teammate': _p('string', 'Roster name of the writer.', minLength=1),
          'writer_model': _p('string', 'Model used to write the change.', minLength=1),
          'writer_family': _p('string', 'Writer model family.', minLength=1),
+         'allow_same_family_fallback': _p('boolean', 'For review_blind or test_design, allow the writer family '
+                                         'only if no other family qualifies.', default=False),
          'payload_bytes': _p('integer', 'Complete staged prompt size in bytes.', minimum=0),
          'context_chars': _p('integer', 'Length of explicit context, excluding staged files.', minimum=0),
          'file_count': _p('integer', 'Agentic writes above three files require interactive tools.', minimum=0),
