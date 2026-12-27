@@ -54,6 +54,11 @@ def _paid(data):
             continue
         group = value
         binding = group.get('binding')
+        # Sanitization must never turn a malformed denial into permission.
+        if key == 'anthropic' and (
+                (group.get('error') is not None and not _token(group['error']))
+                or (group.get('retry_after_utc') is not None and not _utc_or_none(group['retry_after_utc']))):
+            continue
         pool = {
             'source': group['source'] if _token(group.get('source')) else None,
             'error': group['error'] if _token(group.get('error')) else None,
@@ -132,16 +137,60 @@ def read_snapshot(path=None, *, now=None):
         return None
 
 
+def retry_active(info, now=None):
+    retry = info.get('retry_after_utc')
+    return retry is not None and _timestamp(retry) > (now or datetime.now(timezone.utc))
+
+
+def anthropic_available(snapshot, now=None):
+    if not snapshot or snapshot.get('stale') is not False:
+        return False
+    pool = snapshot.get('paid', {}).get('anthropic', {})
+    try:
+        return (pool.get('source') == 'live' and pool.get('error') is None
+                and pool.get('binding') != 'exhausted' and not retry_active(pool, now))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+_FAMILIES = (
+    ('gemini', ('gemini',)),
+    ('claude', ('claude', 'anthropic', 'sonnet', 'opus', 'haiku')),
+    ('openai', ('openai', 'gpt', 'chatgpt', 'codex', 'o-series')),
+    ('qwen', ('qwen', 'qwq')),
+    ('llama', ('llama', 'meta-llama', 'codellama')),
+    ('gemma', ('gemma', 'codegemma')),
+    ('deepseek', ('deepseek', 'deep-seek')),
+    ('mistral', ('mistral', 'mixtral', 'codestral', 'ministral')),
+    ('grok', ('grok',)),
+    ('phi', ('phi',)),
+    ('kimi', ('kimi', 'moonshot')),
+    ('glm', ('glm', 'chatglm')),
+)
+
+
+def model_family(value):
+    """Prefer model identifiers over provider namespaces and ignore version tags."""
+    text = value.strip().casefold().replace('_', '-')
+    parts = [p for p in re.split(r'[/\\]+', text) if p]
+    for part in (token for component in reversed(parts) for token in reversed(component.split(':'))):
+        if re.match(r'o\d+(?:\b|[-.])', part):
+            return 'openai'
+        for family, aliases in _FAMILIES:
+            if part.startswith(aliases):
+                return family
+    return None
+
+
 def quota_for(snapshot, route, model):
     if not snapshot or snapshot.get('stale'):
         return 'unknown'
     info = None
     if route == 'agy-acp' and isinstance(model, str):
-        prefix = re.split(r'[/\\]+', model.strip().lower())[-1]
-        if prefix.startswith('gemini'):
+        family = model_family(model)
+        if family == 'gemini':
             info = snapshot['paid'].get(GEMINI)
-        elif (prefix.startswith(('claude', 'gpt', 'chatgpt', 'codex', 'sonnet', 'opus', 'haiku'))
-              or re.match(r'o\d+', prefix)):
+        elif family in ('claude', 'openai'):
             info = snapshot['paid'].get(PARTNERS)
     elif route in (CODEX, 'google-ai-ultra', 'anthropic'):
         info = snapshot['paid'].get(route)

@@ -3,9 +3,9 @@ import re
 from datetime import datetime
 from math import log10
 
-from .quota_snapshot import quota_for
+from .quota_snapshot import anthropic_available, quota_for
 from .route_policy import max_prompt_bytes
-from .teammates_config import BIFROST_ROUTES
+from .teammates_config import BIFROST_ROUTES, NATIVE_ROUTES
 from .teammates_consent import MAX_CONTEXT_CHARS
 
 
@@ -22,32 +22,15 @@ _READER_SPECIALTIES = (
 )
 _CYCLES = {'weekly': 604800, 'monthly': 2592000}
 _UNKNOWN = (0.75, 1.0, True)
-_FAMILIES = (
-    ('gemini', ('gemini',)),
-    ('claude', ('claude', 'anthropic', 'sonnet', 'opus', 'haiku')),
-    ('openai', ('openai', 'gpt', 'chatgpt', 'codex', 'o-series')),
-    ('qwen', ('qwen', 'qwq')),
-    ('llama', ('llama', 'meta-llama', 'codellama')),
-    ('gemma', ('gemma', 'codegemma')),
-    ('deepseek', ('deepseek', 'deep-seek')),
-    ('mistral', ('mistral', 'mixtral', 'codestral', 'ministral')),
-    ('grok', ('grok',)),
-    ('phi', ('phi',)),
-    ('kimi', ('kimi', 'moonshot')),
-    ('glm', ('glm', 'chatglm')),
-)
 
 
 def _family(value, route=None):
-    """Prefer model identifiers over provider namespaces and ignore version tags."""
+    from .quota_snapshot import model_family
+    family = model_family(value)
+    if family:
+        return family
     text = value.strip().casefold().replace('_', '-')
     parts = [p for p in re.split(r'[/\\]+', text) if p]
-    for part in reversed(parts):
-        if re.match(r'o\d+(?:\b|[-.])', part):
-            return 'openai'
-        for family, aliases in _FAMILIES:
-            if part.startswith(aliases):
-                return family
     if route == 'openai-codex':
         return 'openai'
     return re.split('[:@]', parts[-1] if parts else text, maxsplit=1)[0]
@@ -68,7 +51,7 @@ def _specialty_matches(name, role, capability):
     if tags is not None:
         return capability in tags
     if role['access'] == 'scoped_write':
-        return capability != 'write_agentic' or not name.startswith('developer_routine')
+        return role.get('staged_tool_writer') or capability != 'write_agentic' or not name.startswith('developer_routine')
     if role['access'] == 'read_only':
         for prefixes, specialty in _READER_SPECIALTIES:
             if name.startswith(prefixes):
@@ -84,14 +67,16 @@ def _eligibility(name, role, capability, family, writers, payload_bytes, context
     if not _specialty_matches(name, role, capability):
         return 'capability_mismatch'
     if (capability == 'write_agentic' and file_count is not None and file_count > 3
-            and route != 'agy-acp'):
+            and route != 'agy-acp' and not role.get('staged_tool_writer')):
         return 'requires_interactive'
     if capability == 'review_blind' and family in writers:
         return 'same_family_as_writer'
-    if route == 'agy-acp':
-        if context_chars is not None and context_chars > MAX_CONTEXT_CHARS:
-            return 'context_too_large'
-    elif route in ('openai-codex', *BIFROST_ROUTES):
+    if context_chars and not (route == 'agy-acp' and access in ('read_only', 'scoped_write')
+                              or route in NATIVE_ROUTES and access == 'read_only' or route == 'bifrost-local'):
+        return 'context_unsupported'
+    if context_chars is not None and context_chars > MAX_CONTEXT_CHARS:
+        return 'context_too_large'
+    if route in (*NATIVE_ROUTES, *BIFROST_ROUTES) and not role.get('staged_tool_writer'):
         if payload_bytes is not None and payload_bytes > max_prompt_bytes(role):
             return 'payload_too_large'
     return None
@@ -117,6 +102,8 @@ def _binding(quota):
 
 
 def _quota_gate(snapshot, route, quota, now, reserve):
+    if route == 'anthropic' and not anthropic_available(snapshot, now):
+        return 'provider_unavailable'
     if not snapshot or snapshot.get('stale'):
         return None
     if route in BIFROST_ROUTES:
@@ -166,7 +153,7 @@ def _quota_factors(route, quota, now):
     # measure spending pace. Prefer the binding long window when given.
     window = binding
     if binding == '5h':
-        window = next((key for key in _CYCLES if quota.get(key, {}).get('effective_pct') is not None), None)
+        window = next((key for key in ('weekly', 'monthly') if quota.get(key, {}).get('effective_pct') is not None), None)
     pace = 1.0
     if window in _CYCLES:
         bucket = quota[window]

@@ -34,7 +34,9 @@ _RULES = (
 
 
 def automatic_writer(runner, role):
-    return type(runner) is CodexStagedWriter and codex_writer_role(role)
+    from .codex_tool_writer import CodexStagedToolWriter
+    expected = CodexStagedToolWriter if role.get('staged_tool_writer') else CodexStagedWriter
+    return type(runner) is expected and runner.provider == role['route'] and runner.supports_role(role)
 
 
 def _unique_object(pairs):
@@ -110,10 +112,10 @@ class CodexStagedWriter(ContextReview):
     kind = 'teammates.writer.v1'
 
     def supports_role(self, role):
-        return codex_writer_role(role)
+        return codex_writer_role(role) and self.provider == role['route']
 
     def supports(self, plan):
-        return (self.supports_role(plan) and not plan['tools'] and bool(plan.get('preview_root'))
+        return (self.supports_role(plan) and 'context' not in plan and not plan['tools'] and bool(plan.get('preview_root'))
                 and 'edit_plan' not in plan and bool(plan['writable_paths'])
                 and set(plan['source_snapshot']) == set(plan['writable_paths'] + plan['read_paths'])
                 and not set(plan['read_paths']).intersection(plan['writable_paths']))
@@ -124,7 +126,12 @@ class CodexStagedWriter(ContextReview):
         brief['new_paths'] = [name for name in plan['writable_paths'] if name not in files]
         brief['files'] = {name: data.decode('utf-8') for name, data in files.items()}
         body = cls._body(plan, _RULES + plan['instructions'], brief)
-        body['text'] = {'format': _FORMAT}
+        if 'messages' in body:
+            body['messages'][0]['content'] += '\nReturn only JSON matching ' + json.dumps(_FORMAT['schema'])
+            body['response_format'] = {'type': 'json_schema', 'json_schema': {
+                key: _FORMAT[key] for key in ('name', 'strict', 'schema')}}
+        else:
+            body['text'] = {'format': _FORMAT}
         if len(json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode()) > max_prompt_bytes(plan):
             raise PromptTooLarge
         return body

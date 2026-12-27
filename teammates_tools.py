@@ -44,7 +44,7 @@ SPECS = {
          'writer_model': _p('string', 'Model used to write the change.', minLength=1),
          'writer_family': _p('string', 'Writer model family.', minLength=1),
          'payload_bytes': _p('integer', 'Complete staged prompt size in bytes.', minimum=0),
-         'context_chars': _p('integer', 'Length of AGY context.', minimum=0),
+         'context_chars': _p('integer', 'Length of explicit context, excluding staged files.', minimum=0),
          'file_count': _p('integer', 'Agentic writes above three files require interactive tools.', minimum=0),
          'reserve_floor_pct': _p('number', 'Exclude paid roles at or below this percent.',
                                  minimum=0, maximum=90, default=10),
@@ -256,7 +256,10 @@ def _quota_text(info):
     if not isinstance(info, dict):
         return 'unknown'
     parts = [f"{window} {info[window]['effective_pct']:.4g}%" for window in ('5h', 'weekly', 'monthly') if window in info]
-    if info.get('source') == 'cooldown' or info.get('binding') == 'exhausted' or info.get('error'):
+    from .quota_snapshot import retry_active
+    if retry_active(info):
+        parts.append('retry_after_utc ' + info['retry_after_utc'])
+    if info.get('source') in ('cooldown', 'unavailable') or info.get('binding') == 'exhausted' or info.get('error'):
         parts.append('unavailable')
     if 'gateway' in info:
         parts.append('gateway ' + info['gateway'])

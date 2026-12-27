@@ -11,12 +11,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
-from .teammates_config import BIFROST_MODES
+from .teammates_config import BIFROST_MODES, NATIVE_ROUTES
 
 SUPERVISED = {
     'teammates.acp.v1': 'agy-acp',
-    'teammates.review.v1': 'openai-codex',
-    'teammates.writer.v1': 'openai-codex',
+    **{f'{prefix}.{mode}.v1': route for route, prefix in NATIVE_ROUTES.items() for mode in ('review', 'writer')},
+    'teammates.codex_tools.v1': 'openai-codex',
     **{kind: route for (route, _), (_, kind) in BIFROST_MODES.items()},
 }
 

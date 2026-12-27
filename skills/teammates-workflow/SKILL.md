@@ -25,7 +25,7 @@ budgets or permissions.
 - **Supervised roster essentials:** supply `board`, `kanban_task`, `teammate`, `goal`, `time_limit_seconds`
   (180-300s read-only/1–3 files; 480-600s for 4+ files; max 900s) and `acceptance_check`. Prefer 1-4 files in
   `writable_paths` per card (each under 1 MiB) and stage every referenced file in `read_paths` or `context`
-  (`context` up to 64,000 characters). AGY refuses out-of-scope reads: a freeform turn tolerates at most 5 out-of-scope read attempts, each of which must fail; a completed out-of-scope read, an out-of-scope edit or any miss in a fixed `edit_plan` fails the turn immediately. Codex requests fit 384 KiB, Bifrost 128 KiB. Check `changes.diff` and `staged/` independently; never silently
+  (`context` up to 64,000 characters). AGY refuses out-of-scope reads: a freeform turn tolerates at most 5 out-of-scope read attempts, each of which must fail; a completed out-of-scope read, an out-of-scope edit or any miss in a fixed `edit_plan` fails the turn immediately. Tool-free `openai-codex`, `google-ai-ultra` and opportunistic `anthropic` fit 384 KiB; Bifrost 128 KiB. For larger scopes use Codex `staged_tool_writer: true` or AGY. Check `changes.diff` and `staged/` independently; never silently
   expand scope or promote edits.
 - **Tool flow:**
   1. `teammate_assign(teammate, goal, context?)` returns a `run_id` immediately; add `wait_seconds` (up to 300)
@@ -53,5 +53,5 @@ budgets or permissions.
 
 ## Load on Demand (paths relative to skill root)
 
-- Supervised AGY/Codex writer & reader payload rules, revisions, `fork_from_run_id`, research limits, and preview-only roles: `references/supervised-modes.md`
+- Supervised AGY/native writer & reader payload rules, revisions, `fork_from_run_id`, research limits, and preview-only roles: `references/supervised-modes.md`
 - Full Kanban chain walkthrough, `model`/`route`/`reasoning_effort` build compatibility, `push_completion` details, and worked example: `references/chains-and-routing.md`

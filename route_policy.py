@@ -6,7 +6,7 @@ import stat
 from pathlib import Path
 
 from .quota_snapshot import quota_for, read_snapshot
-from .teammates_config import bifrost_kind, codex_writer_role, parse
+from .teammates_config import NATIVE_ROUTES, bifrost_kind, codex_writer_role, parse, staged_tool_writer_role
 from .teammates_service import error, role_hash
 
 _PREVIEW_KEYS = {'preview', 'teammate', 'goal', 'board', 'kanban_task', 'writable_paths', 'source_root', 'read_paths',
@@ -162,18 +162,18 @@ def preview_assignment(service, args, *, config=None):
     role = config['teammates'][name]
     if not role.get('access'):
         return error('config_error', 'A preview requires a supervised role with explicit access.')
-    from .context_review import ContextReview
-    reviewer = getattr(service.host, 'reviewer', None)
-    reader = isinstance(reviewer, ContextReview) and reviewer.supports_role(role)
+    from .context_review import ContextReview, native_runner
+    reviewer = native_runner(service.host, role)
+    reader = role['access'] == 'read_only' and isinstance(reviewer, ContextReview) and reviewer.supports_role(role)
     try:
         if (role.get('web_research') or role['access'] == 'public_only') and args.keys() & {'source_root', 'read_paths', 'writable_paths'}:
             raise ValueError('Public research accepts no project scope.')
         has_reads = 'read_paths' in args
         local = role['route'] == 'bifrost-local' and bool(bifrost_kind(role))
-        writer = codex_writer_role(role) or (local and role['access'] == 'scoped_write')
+        writer = codex_writer_role(role) or staged_tool_writer_role(role) or (local and role['access'] == 'scoped_write')
         if has_reads and ('source_root' not in args or (role['route'] != 'agy-acp' and not (reader or writer or local))
                           or role['access'] not in ('scoped_write', 'read_only')):
-            raise ValueError('Staged reads require a private AGY, local or tool-free Codex role with a source_root.')
+            raise ValueError('Staged reads require a private AGY, local or native staged role with a source_root.')
         if 'source_root' in args and role['access'] != 'scoped_write' and not has_reads:
             raise ValueError('A read-only source_root requires explicit read_paths.')
         # A legacy inspection-only preview can still inspect preview_root. A real
@@ -211,7 +211,7 @@ def preview_assignment(service, args, *, config=None):
 
 MAX_INPUT = 1024 * 1024
 MAX_PROMPT_BYTES = 128 * 1024  # Bifrost (local and free) request bodies.
-MAX_CODEX_PROMPT_BYTES = 384 * 1024  # Tool-free openai-codex readers and staged writers.
+MAX_CODEX_PROMPT_BYTES = 384 * 1024  # Tool-free native readers and staged writers.
 
 
 class PromptTooLarge(ValueError):
@@ -220,7 +220,7 @@ class PromptTooLarge(ValueError):
 
 def max_prompt_bytes(plan):
     """The UTF-8 JSON request ceiling for this route. Anything not a Codex reader or writer keeps 128 KiB."""
-    codex = plan.get('route') == 'openai-codex' and (plan.get('access') == 'read_only' or codex_writer_role(plan))
+    codex = plan.get('route') in NATIVE_ROUTES and (plan.get('access') == 'read_only' or codex_writer_role(plan))
     return MAX_CODEX_PROMPT_BYTES if codex else MAX_PROMPT_BYTES
 
 
@@ -261,14 +261,14 @@ def approved_inputs(plan):
     if not names:
         return {}, {}
     local = plan['route'] == 'bifrost-local' and bool(bifrost_kind(plan))
-    may_create = not edits and (plan['route'] == 'agy-acp' or codex_writer_role(plan) or local)
+    may_create = not edits and (plan['route'] == 'agy-acp' or codex_writer_role(plan) or staged_tool_writer_role(plan) or local)
     creatable = plan['writable_paths'] if may_create else ()
     actual, root = _scope(plan['access'], names, project_root(plan['preview_root']),
                           reading=True, creatable=creatable)
     if actual != names or root != plan['preview_root']:
         raise ValueError('Noncanonical source.')
     snapshots, contents = {}, {}
-    codex_reader = plan['route'] == 'openai-codex' and plan['access'] == 'read_only'
+    codex_reader = plan['route'] in NATIVE_ROUTES and plan['access'] == 'read_only'
     remaining = max_prompt_bytes(plan) if local or codex_reader or codex_writer_role(plan) else None
     for i, name in enumerate(names):
         file = Path(root) / name

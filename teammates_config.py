@@ -25,10 +25,24 @@ logger = logging.getLogger(__name__)
 _logged_errors, _log_lock = set(), threading.Lock()
 
 
+NATIVE_ROUTES = {'openai-codex': 'teammates', 'google-ai-ultra': 'teammates.google',
+                 'anthropic': 'teammates.anthropic'}
+
+
 def codex_writer_role(role):
+    return (role.get('staged_writer') is True and not role.get('staged_tool_writer')
+            and role.get('route') in tuple(NATIVE_ROUTES) and _writer_settings(role))
+
+
+def staged_tool_writer_role(role):
+    return (role.get('staged_tool_writer') is True and role.get('route') == 'openai-codex'
+            and not any(role.get(key) for key in ('staged_writer', 'automatic_context', 'automatic_public', 'web_research'))
+            and _writer_settings(role))
+
+
+def _writer_settings(role):
     model = role.get('model')
-    return (role.get('staged_writer') is True and role.get('route') == 'openai-codex'
-            and role.get('access') == 'scoped_write' and isinstance(model, str)
+    return (role.get('access') == 'scoped_write' and isinstance(model, str)
             and 0 < len(model) <= MAX_LABEL and model.isprintable() and model == model.strip()
             and not role.get('toolsets') and not role.get('reasoning_effort'))
 
@@ -116,7 +130,7 @@ def parse(raw):
         warnings = []
         teammate = {'description': '', 'instructions': '', 'toolsets': None,
                     'model': None, 'route': None, 'reasoning_effort': None}
-        allowed = FIELDS | {'automatic_context', 'staged_writer', 'web_research', 'automatic_public'} if supervised else FIELDS
+        allowed = FIELDS | {'staged_tool_writer', 'automatic_context', 'staged_writer', 'web_research', 'automatic_public'} if supervised else FIELDS
         for key in values.keys() - allowed:
             errors.append(f'{name}: unknown key {key}')
         for key, limit in [('description', 300), ('instructions', 4000)]:
@@ -153,23 +167,33 @@ def parse(raw):
                     errors.append(f'{name}.web_research: requires public instructions and AGY web_only')
                 else:
                     teammate['web_research'] = True
+            if 'staged_tool_writer' in values:
+                if not staged_tool_writer_role(values) or values.keys() & {
+                        'staged_writer', 'automatic_context', 'automatic_public', 'web_research', 'reasoning_effort', 'toolsets'}:
+                    errors.append(f'{name}.staged_tool_writer: requires exclusive scoped_write on openai-codex')
+                else:
+                    teammate['staged_tool_writer'] = True
+            if teammate['route'] in ('google-ai-ultra', 'anthropic') and (
+                    not (values.get('automatic_context') is True or values.get('staged_writer') is True)
+                    or values.keys() & {'toolsets', 'reasoning_effort'}):
+                errors.append(f'{name}: requires tool-free automatic_context or staged_writer')
             if not bifrost and 'staged_writer' in values:
                 if not codex_writer_role(values):
-                    errors.append(f'{name}.staged_writer: requires scoped_write on openai-codex with an explicit '
+                    errors.append(f'{name}.staged_writer: requires scoped_write on a native route with an explicit '
                                   'model ID and no toolsets or reasoning effort')
                 else:
                     teammate['staged_writer'] = True
             if not bifrost and 'automatic_context' in values:
                 auto = values['automatic_context']
-                if (type(auto) is not bool or teammate['route'] != 'openai-codex'
+                if (type(auto) is not bool or teammate['route'] not in NATIVE_ROUTES
                         or values.get('access') != 'read_only' or teammate['reasoning_effort']):
-                    errors.append(f'{name}.automatic_context: expected boolean on tool-free Codex read_only')
+                    errors.append(f'{name}.automatic_context: expected boolean on tool-free native read_only')
                 else:
                     teammate['automatic_context'] = auto
             if values.get('toolsets') is not None:
                 errors.append(f'{name}: omit toolsets in preview mode; access is explicit')
-            if teammate['route'] not in ('agy-acp', 'openai-codex', *BIFROST_ROUTES):
-                errors.append(f'{name}.route: expected agy-acp, openai-codex, bifrost-local or bifrost-free')
+            if teammate['route'] not in ('agy-acp', *NATIVE_ROUTES, *BIFROST_ROUTES):
+                errors.append(f'{name}.route: expected agy-acp, openai-codex, google-ai-ultra, anthropic, bifrost-local or bifrost-free')
             if teammate['route'] == 'agy-acp' and values.get('reasoning_effort') not in (
                     None, 'low', 'medium', 'high', 'xhigh'):
                 errors.append(f'{name}.reasoning_effort: expected low, medium, high or xhigh')
@@ -187,7 +211,7 @@ def parse(raw):
                 teammate['access'] = values['access']
         if 'capabilities' in values:
             tags = values['capabilities']
-            if (isinstance(tags, list) and all(tag in CAPABILITIES for tag in tags)
+            if (isinstance(tags, list) and tags and all(tag in CAPABILITIES for tag in tags)
                     and len(set(tags)) == len(tags)):
                 teammate['capabilities'] = list(tags)
             else:

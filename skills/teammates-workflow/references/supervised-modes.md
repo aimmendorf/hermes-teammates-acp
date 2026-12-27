@@ -1,6 +1,6 @@
 # Supervised Teammate Modes, Revisions, Warm Handoffs & Limits
 
-For an automatic AGY or Codex role, send the full scoped assignment or revision directly. Include the
+For an automatic AGY or native role, send the full scoped assignment or revision directly. Include the
 board, card, teammate, goal, time limit, acceptance check and role-specific scope. Revisions also need
 feedback. Do not ask the user to approve the run. The client handles permission callbacks according
 to the scope. `preview: true` is a dry run, not a required step.
@@ -27,16 +27,25 @@ The ceiling is 900s. Repeat `teammate_wait` in 300s chunks while the run is pend
 
 ## Role-Specific Scope & Payloads
 
-- **AGY and staged Codex writers:** supply the absolute project Git root as `source_root`, exact relative `writable_paths`
+- **AGY and staged native writers:** supply the absolute project Git root as `source_root`, exact relative `writable_paths`
   for edits or new files, and optional `read_paths` for existing reference files. Prefer 1-4 files in
   `writable_paths` per card (each staged file must be under 1 MiB) and split larger changes across cards rather
   than packing 6+ files into one turn. Omit `edit_plan`
   for coding; it is a test fixture. No directories, globs, shell or in-place edits. Review names
   `changes.diff` and `staged/`. Check the patch independently; it is not applied automatically.
-  The staged Codex writer sends all named file contents to the pinned model, without tools.
+  The single-shot `staged_writer` sends all named file contents to the pinned model, without tools.
   Supply the spec in the goal, acceptance check or read-only files, not in `context`. The
   entire UTF-8 request must fit in 384 KiB (bifrost-local writers: 128 KiB); narrow the paths rather than
   clipping files.
+- **Native routes:** `openai-codex`, `google-ai-ultra` and `anthropic` support `automatic_context` for
+  `read_only` or `staged_writer` for `scoped_write`. Pin a model; omit toolsets and reasoning effort.
+  Anthropic is opportunistic: both recommendations and dispatch require a fresh live quota snapshot
+  without errors, exhaustion or active cooldown. Choose another route if unavailable.
+- **Codex `staged_tool_writer`:** opt into this mode alone for `openai-codex` with `scoped_write`,
+  a pinned model, no toolsets or reasoning effort. Up to 64 files (1 MiB each) are staged, not sent
+  in one prompt. Only `view_file`, exact `edit_file` and `write_file` for declared new files are
+  available. No shell or network. The sixth denied read or any unauthorized write aborts the run.
+  Limits: 16 model turns, 48 tool calls and the assignment deadline. Review the bundle before applying.
 - **AGY read-only roles:** supply `source_root` and explicit `read_paths` to read only those staged
   copies. Without files, send a self-contained brief. No commands or test execution.
   Both private AGY modes allow `context` excerpts (up to 64,000 characters). Restate scope on every revision.
@@ -50,9 +59,9 @@ The ceiling is 900s. Repeat `teammate_wait` in 300s chunks while the run is pend
   after detection). The host allows three public HTTPS requests including redirects, then sends
   the pages back in the same session. Verify the returned citations independently. No MCP or
   automatic fallback. Other web_only roles still analyze supplied text without browsing.
-- **Tool-free Codex readers:** send inline `context` (diff or excerpts), a project Git `source_root` with
+- **Tool-free native readers:** send inline `context` (diff or excerpts), a project Git `source_root` with
   existing relative `read_paths`, or both. The reviewer requires at least one. Restate scope on revisions.
-  Codex receives the full text of each named file, not filesystem access. The complete UTF-8 JSON request
+  The model receives the full text of each named file, not filesystem access. The complete UTF-8 JSON request
   must fit in 384 KiB (bifrost-local: 128 KiB); narrow the scope rather than clipping. Inline `context` is
   limited to 64,000 characters. No tools, history or `writable_paths`.
   For **automatic** roles call directly; they skip the approval dialog and its 12,000-byte proposal cap.

@@ -16,8 +16,8 @@ import time
 from uuid import uuid4
 
 from .acp_lifecycle import SUPERVISED, AcpHandle, AcpLifecycle
-from .context_review import ContextReview, automatic_context
-from .quota_snapshot import quota_for, read_snapshot
+from .context_review import ContextReview, automatic_context, native_runner
+from .quota_snapshot import anthropic_available, quota_for, read_snapshot
 from .teammates_config import CAPABILITIES, canonical_lane, parse
 from .teammates_host import BoardMissing
 from .teammates_store import INSTANCE_ID
@@ -1403,14 +1403,16 @@ class TeammatesService:
                     from .bifrost_runner import runner_for
                     if not self.host.isolated and not config['config_errors'] and runner_for(self.host, teammate):
                         teammates[-1].update(preview_only=False, admission='automatic', unsupported=[])
-                elif teammate.get('staged_writer'):
+                elif teammate['route'] == 'anthropic' and not anthropic_available(snapshot):
+                    teammates[-1].update(preview_only=True, admission='unavailable')
+                elif teammate.get('staged_writer') or teammate.get('staged_tool_writer'):
                     from .codex_writer import automatic_writer
                     if (not self.host.isolated and not config['config_errors']
-                            and automatic_writer(getattr(self.host, 'writer', None), teammate)):
+                            and automatic_writer(native_runner(self.host, teammate), teammate)):
                         teammates[-1].update(preview_only=False, admission='automatic', unsupported=[])
-                elif (isinstance(self.host.reviewer, ContextReview) and self.host.reviewer.supports_role(teammate)
+                elif (type(reviewer := native_runner(self.host, teammate)) is ContextReview and reviewer.supports_role(teammate)
                       and not self.host.isolated and not config['config_errors']):
-                    if automatic_context(self.host.reviewer, teammate):
+                    if automatic_context(reviewer, teammate):
                         teammates[-1].update(preview_only=False, admission='automatic', unsupported=[])
                     elif callable(getattr(self.host.ctx, 'ask_choice', None)):
                         teammates[-1].update(preview_only=False, admission='context only', unsupported=[])

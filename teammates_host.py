@@ -56,6 +56,8 @@ class HermesHost:
         self.bifrost = {}
         self.reviewer = None
         self.writer = None
+        self.tool_writer = None
+        self.native = {}
         self.acp = None  # Transport is never discovered from a tool argument or the roster.
         self.token_receipts = False
         self.isolated = os.environ.get('HERMES_PLUGIN_HOST_PROCESS', '').strip().lower() not in ('', '0', 'false')
@@ -206,12 +208,18 @@ class HermesHost:
         self.acp = AcpLifecycle(transport=transport) if transport else None
         self.reviewer = ContextReview()
         self.writer = CodexStagedWriter()
+        from .codex_tool_writer import CodexStagedToolWriter
+        from .teammates_config import NATIVE_ROUTES
+        self.tool_writer = CodexStagedToolWriter()
+        self.native = {runner.kind: runner for route in NATIVE_ROUTES if route != 'openai-codex'
+                       for runner in (ContextReview(provider=route), CodexStagedWriter(provider=route))}
         self.bifrost = runners()
 
     def service_for(self, handle):
         from .acp_lifecycle import AcpHandle
         if isinstance(handle, AcpHandle):
             runner = {'teammates.review.v1': self.reviewer, 'teammates.writer.v1': self.writer,
+                      'teammates.codex_tools.v1': self.tool_writer, **self.native,
                       'teammates.acp.v1': self.acp, **self.bifrost}.get(handle.kind)
             if runner is None or runner.kind != handle.kind or runner.provider != handle.provider:
                 raise RuntimeError('No matching supervised lifecycle attached')

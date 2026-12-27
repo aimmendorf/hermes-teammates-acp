@@ -169,8 +169,8 @@ def test_context_and_payload_limits_are_route_specific(route_call):
     roster = {'agy': role(), 'codex': role('gpt-5', CODEX)}
     assert names(route_call(roster, context_chars=MAX_CONTEXT_CHARS)) == ['agy', 'codex']
     result = route_call(roster, context_chars=MAX_CONTEXT_CHARS + 1)
-    assert names(result) == ['codex']
-    assert reasons(result) == {'agy': 'context_too_large'}
+    assert not names(result)
+    assert reasons(result) == {name: 'context_too_large' for name in roster}
     assert names(route_call(roster, payload_bytes=999999)) == ['agy']
 
 

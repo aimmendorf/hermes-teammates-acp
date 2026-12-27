@@ -1,8 +1,12 @@
-"""Hermes Codex one-shot context review. Never construct a tool-bearing child agent."""
+"""Hermes native one-shot context review. Never construct a tool-bearing child agent."""
 
 import asyncio
 import threading
 import json
+from types import SimpleNamespace
+
+from . import quota_snapshot
+from .teammates_config import NATIVE_ROUTES
 
 from .acp_lifecycle import AcpLifecycle, Refused
 
@@ -81,6 +85,67 @@ class _ResponsesUsage:
         )
 
 
+def _field(obj, name, default=None):
+    return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
+
+
+class _ChatUsage(_ResponsesUsage):
+    def __init__(self, usage):
+        def optional(obj, key, default=None):
+            value = _field(obj, key)
+            return default if value is None else value
+
+        prompt = optional(usage, 'prompt_tokens', optional(usage, 'input_tokens'))
+        output = optional(usage, 'completion_tokens', optional(usage, 'output_tokens'))
+        total = prompt + output if type(prompt) is int and type(output) is int else None
+        inputs = optional(usage, 'prompt_tokens_details', optional(usage, 'input_tokens_details'))
+        outputs = optional(usage, 'completion_tokens_details', optional(usage, 'output_tokens_details'))
+        super().__init__(SimpleNamespace(
+            input_tokens=prompt, output_tokens=output, total_tokens=optional(usage, 'total_tokens', total),
+            input_tokens_details=SimpleNamespace(cached_tokens=optional(inputs, 'cached_tokens', 0)),
+            output_tokens_details=SimpleNamespace(reasoning_tokens=optional(outputs, 'reasoning_tokens', 0))))
+
+
+def _chat_reply(client, body, timeout, cancelled):
+    if callable(getattr(client, 'with_options', None)):
+        api = client.with_options(max_retries=0, timeout=timeout)
+    else:
+        api = client
+        body = dict(body, timeout=timeout)
+    try:
+        result = api.chat.completions.create(**body)
+    except (TypeError, ValueError) as exc:
+        if 'response_format' not in body or 'response_format' not in str(exc) or cancelled():
+            raise
+        result = api.chat.completions.create(**{k: v for k, v in body.items() if k != 'response_format'})
+    choices = _field(result, 'choices')
+    if cancelled() or not choices or len(choices) != 1:
+        raise Refused('Missing or ambiguous chat response')
+    message = _field(choices[0], 'message')
+    text = _field(message, 'content')
+    if (_field(choices[0], 'finish_reason') not in (None, 'stop') or _field(message, 'role', 'assistant') != 'assistant'
+            or _field(message, 'tool_calls') or _field(message, 'function_call') or _field(message, 'refusal')
+            or not isinstance(text, str) or not text.strip()):
+        raise Refused('Unexpected chat response')
+    return text, _field(result, 'usage')
+
+
+def native_runner(host, role):
+    route = role['route']
+    if route not in NATIVE_ROUTES:
+        return None
+    writer = role['access'] == 'scoped_write'
+    if route == 'openai-codex':
+        attr = 'tool_writer' if role.get('staged_tool_writer') else 'writer' if writer else 'reviewer'
+        return getattr(host, attr, None)
+    mode = 'writer' if writer else 'review'
+    kind = f'{NATIVE_ROUTES[route]}.{mode}.v1'
+    runner = getattr(host, 'native', {}).get(kind)
+    if runner and runner.kind == kind and runner.provider == route:
+        return runner
+    return None
+
+
 def automatic_context(runner, role):
     # Opt in per roster entry. A future writer subclass must not inherit this policy.
     return (type(runner) is ContextReview and role.get("automatic_context") is True
@@ -91,9 +156,12 @@ class ContextReview(AcpLifecycle):
     provider = "openai-codex"
     kind = "teammates.review.v1"
 
-    def __init__(self, resolver=resolve):
+    def __init__(self, resolver=resolve, *, provider=None):
         super().__init__()
         self.resolver = resolver
+        if provider is not None:
+            self.provider = provider
+            self.kind = self.kind.replace('teammates.', NATIVE_ROUTES[provider] + '.', 1)
 
     @property
     def binding(self):
@@ -163,6 +231,10 @@ class ContextReview(AcpLifecycle):
 
     @staticmethod
     def _body(plan, instructions, brief):
+        if plan.get('route') in ('google-ai-ultra', 'anthropic'):
+            return {'model': plan['model'], 'messages': [
+                {'role': 'system', 'content': instructions},
+                {'role': 'user', 'content': json.dumps(brief, ensure_ascii=False)}]}
         return {
             "stream": True, "model": plan["model"], "store": False, "tools": [], "tool_choice": "none",
             "instructions": instructions,
@@ -177,25 +249,36 @@ class ContextReview(AcpLifecycle):
 
         def request():
             nonlocal client
-            client, actual = attempt.binding[0](self.provider, model=plan["model"], raw_codex=True)
+            if self.provider == 'anthropic' and not quota_snapshot.anthropic_available(quota_snapshot.read_snapshot()):
+                raise Refused('Anthropic unavailable')
+            options = {'raw_codex': True} if self.provider == 'openai-codex' else {}
+            client, actual = attempt.binding[0](self.provider, model=plan["model"], **options)
             if client is None:
-                raise Refused("Codex is unavailable")
+                raise Refused("Native provider is unavailable")
             try:
                 if actual != plan["model"] or attempt.cancel.is_set() or abort.is_set():
-                    raise Refused("Codex context review unavailable or cancelled")
+                    raise Refused("Native request unavailable or cancelled")
+                if self.provider != 'openai-codex':
+                    return _chat_reply(client, body, plan['time_limit_seconds'],
+                                       lambda: abort.is_set() or attempt.cancel.is_set())
                 api = client.with_options(max_retries=0, timeout=plan["time_limit_seconds"])
                 with api.responses.create(**body) as stream:
                     return _read_reply(stream, actual, lambda: abort.is_set() or attempt.cancel.is_set())
             finally:
-                client.close()
+                getattr(client, 'close', lambda: None)()
 
         try:
             text, usage = await asyncio.to_thread(request)
         except asyncio.CancelledError:
             abort.set()
             if client is not None:
-                client.close()
+                getattr(client, 'close', lambda: None)()
             raise
-        if usage is not None:
+        if self.provider != 'openai-codex':
+            attempt.client.usage = _ChatUsage(usage)
+            receipt = attempt.client.usage.receipt()
+            if receipt['usage_source'] != 'final' or receipt['usage_issue']:
+                raise Refused('Unverified chat usage')
+        elif usage is not None:
             attempt.client.usage = _ResponsesUsage(usage)
         return text

@@ -57,6 +57,7 @@ jobs:
         run: |
           uv run --project ../hermes --no-sync python -m pytest -q -p no:cacheprovider \
             tests/test_acp_*.py tests/test_bifrost.py tests/test_consent.py \
+            tests/test_provider_parity.py tests/test_codex_tool_writer.py \
             tests/test_quota_snapshot.py tests/test_capability_router.py tests/test_routes.py tests/test_workflow_skill.py \
             tests/test_lane_hint.py tests/test_service.py tests/test_v140_full_results.py tests/test_v160_board.py
       - name: No self-updater, no runtime code fetch

@@ -9,9 +9,10 @@ from pathlib import Path
 from uuid import uuid4
 
 from .codex_writer import CodexStagedWriter, automatic_writer
-from .context_review import ContextReview, automatic_context
+from .context_review import ContextReview, automatic_context, native_runner
 from .route_policy import PromptTooLarge, approved_inputs, max_prompt_bytes, preview_assignment
-from .teammates_config import BIFROST_ROUTES, parse
+from . import quota_snapshot
+from .teammates_config import BIFROST_ROUTES, NATIVE_ROUTES, parse
 from .teammates_service import error
 
 ASSIGN = 'teammate_assign'
@@ -66,7 +67,7 @@ def _visible(plan):
 def _policy_role(plan):
     # Mirrors Consent._automatic: only these roster roles can be admitted without a dialog.
     return (plan['route'] == 'agy-acp' or plan['route'] in BIFROST_ROUTES
-            or plan.get('staged_writer') is True or plan.get('automatic_context') is True)
+            or plan.get('staged_tool_writer') is True or plan.get('staged_writer') is True or plan.get('automatic_context') is True)
 
 
 def _proposal(service, name, args):
@@ -93,6 +94,8 @@ def _proposal(service, name, args):
     preview = preview_assignment(service, {k: v for k, v in args.items() if k in FIELDS}, config=config)
     if not preview['ok']:
         return preview
+    if preview['route'] == 'anthropic' and not quota_snapshot.anthropic_available(quota_snapshot.read_snapshot()):
+        return error('provider_unavailable', 'Anthropic route is opportunistic-only and currently in cooldown or unavailable.')
     if preview['access'] == 'scoped_write' and 'source_root' not in args:
         return error('invalid_scope', 'A repository source_root is required for this attempt.')
     board, refusal = service._select_board(args['board'])
@@ -110,9 +113,9 @@ def _proposal(service, name, args):
                 input_visibility='public' if plan['access'] in ('web_only', 'public_only') else 'private',
                 time_limit_seconds=limit, acceptance_check=args['acceptance_check'],
                 feedback=args.get('feedback'), claim_ttl_seconds=config['claim_ttl_seconds'])
-    codex_reader = plan['route'] == 'openai-codex' and plan['access'] == 'read_only'
+    codex_reader = plan['route'] in NATIVE_ROUTES and plan['access'] == 'read_only'
     if codex_reader and 'edit_plan' in args:
-        return error('invalid_preview', 'Codex read-only reviews do not accept edit_plan.')
+        return error('invalid_preview', 'Native read-only reviews do not accept edit_plan.')
     bifrost = plan['route'] in BIFROST_ROUTES
     if bifrost and 'edit_plan' in args:
         return error('invalid_preview', 'Bifrost does not accept edit_plan.')
@@ -122,19 +125,19 @@ def _proposal(service, name, args):
         plan['automatic_public'] = True
     if role.get('web_research'):
         plan['web_research'] = True
-    if role.get('staged_writer') is True:
+    if role.get('staged_writer') or role.get('staged_tool_writer'):
         if 'edit_plan' in args:
-            return error('invalid_preview', 'Codex staged writes do not accept an edit_plan.')
-        plan['staged_writer'] = True
+            return error('invalid_preview', 'Native staged writes do not accept an edit_plan.')
+        plan['staged_tool_writer' if role.get('staged_tool_writer') else 'staged_writer'] = True
     if role.get('automatic_context') is True:
         plan['automatic_context'] = True
     if 'context' in args:
         text = args['context']
-        reviewer = getattr(service.host, 'reviewer', None)
+        reviewer = native_runner(service.host, role)
         private_agy = plan['route'] == 'agy-acp' and plan['access'] in ('read_only', 'scoped_write')
-        native = isinstance(reviewer, ContextReview) and reviewer.supports_role(role)
+        native = role['access'] == 'read_only' and isinstance(reviewer, ContextReview) and reviewer.supports_role(role)
         if not (private_agy or native or plan['route'] == 'bifrost-local') or not isinstance(text, str) or not text.strip() or len(text) > MAX_CONTEXT_CHARS:
-            return error('invalid_preview', 'Explicit excerpts require private AGY, local or read-only Codex.')
+            return error('invalid_preview', 'Explicit excerpts require private AGY, local or native review.')
         plan['context'] = text
     if 'public_brief' in args:
         brief = args['public_brief']
@@ -220,11 +223,11 @@ class Consent:
         acp = self.service.host.acp
         if plan['route'] == 'agy-acp' and isinstance(acp, AcpLifecycle) and acp.supports(plan):
             return acp
-        if plan.get('staged_writer'):
-            writer = getattr(self.service.host, 'writer', None)
+        if plan.get('staged_writer') or plan.get('staged_tool_writer'):
+            writer = native_runner(self.service.host, plan)
             return writer if writer is not None and automatic_writer(writer, plan) and writer.supports(plan) else None
-        reviewer = getattr(self.service.host, 'reviewer', None)
-        if isinstance(reviewer, ContextReview) and reviewer.supports(plan):
+        reviewer = native_runner(self.service.host, plan)
+        if type(reviewer) is ContextReview and reviewer.supports(plan):
             return reviewer
         return None
 
@@ -237,10 +240,10 @@ class Consent:
             return runner is self._runner(plan)
         if plan['route'] == 'agy-acp':
             return runner is host.acp  # _runner checked the full ACP plan.
-        if plan.get('staged_writer'):
-            return (runner is getattr(host, 'writer', None) and automatic_writer(runner, plan)
+        if plan.get('staged_writer') or plan.get('staged_tool_writer'):
+            return (runner is native_runner(host, plan) and automatic_writer(runner, plan)
                     and runner.supports(plan))
-        return (runner is getattr(host, 'reviewer', None) and automatic_context(runner, plan)
+        return (runner is native_runner(host, plan) and automatic_context(runner, plan)
                 and runner.supports(plan))
 
     def _available(self, runner, plan):
