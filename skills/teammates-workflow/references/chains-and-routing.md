@@ -3,10 +3,11 @@
 ## Pick by capability
 
 Before assigning a standing role, call `teammates_recommend(capability="review_blind", writer_teammate="writer")`
-with the actual capability and writer identity (or `writer_model` for controller edits). Blind review excludes
-the writer's model family. Use `write_small` for focused edits, `write_agentic` for complex edits (pass `file_count`;
-above three files requires interactive AGY), `debug` for investigation, `architect` for design and `research_public`
-for public briefs. Include `payload_bytes` for bounded prompts and `context_chars` for AGY when known.
+with the actual capability. By default, read-only names starting with reviewer specialize in review_blind and
+those starting with tester specialize in test_design (test plans and edge cases). General readers can do both.
+Both exclude the writer's model family only when you supply `writer_teammate`, `writer_model` or `writer_family`.
+Use write_small for focused edits, write_agentic for complex edits (pass `file_count`; above three files requires
+interactive AGY), debug for investigation, architect for design and research_public for public briefs. Include `payload_bytes` for bounded prompts and `context_chars` for AGY when known.
 
 Optional roster `capabilities` replace inferred specialties, never access checks. Ranking balances reset pace,
 expiring capacity, success rate and token efficiency. Check `excluded` and `quota_unknown`: missing or stale

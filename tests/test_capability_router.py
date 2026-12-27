@@ -99,7 +99,8 @@ def test_invalid_roles_and_access_are_hard_gates(route_call):
 
 
 @pytest.mark.parametrize('capability,expected', [
-    ('review_blind', ['general', 'reviewer_one', 'tester']),
+    ('review_blind', ['general', 'reviewer_one']),
+    ('test_design', ['general', 'tester']),
     ('architect', ['architect_primary', 'general']),
     ('debug', ['debugger_backup', 'debugger', 'general']),
 ])
@@ -110,6 +111,12 @@ def test_reader_specialization_is_eligibility_not_score(route_call, capability, 
     assert names(result) == sorted(expected)
     assert reasons(result) == {n: 'capability_mismatch' for n in roster.keys() - set(expected)}
     assert len({r['score'] for r in result['ranked']}) == 1
+
+
+def test_tester_prefix_routes_to_test_design_without_writer(route_call):
+    roster = {'tester_one': role(), 'reviewer': role()}
+    assert reasons(route_call(roster)) == {'tester_one': 'capability_mismatch'}
+    assert route_call(roster, 'test_design')['recommended']['teammate'] == 'tester_one'
 
 
 def test_public_research_requires_public_access(route_call):
@@ -178,23 +185,26 @@ def test_context_and_payload_limits_are_route_specific(route_call):
     {'writer_teammate': 'dev'}, {'writer_model': 'google/gemini-2.5-flash'},
     {'writer_family': 'Gemini'},
 ])
-def test_blind_review_isolates_each_writer_source(route_call, source):
-    roster = {'dev': writer(), 'reviewer': role('vendor/GEMINI-3-Pro'),
-              'tester': role('claude-sonnet-4')}
-    result = route_call(roster, **source)
-    assert names(result) == ['tester']
-    assert reasons(result)['reviewer'] == 'same_family_as_writer'
+@pytest.mark.parametrize('capability,reader', [('review_blind', 'reviewer'), ('test_design', 'tester')])
+def test_reader_isolates_each_writer_source(route_call, source, capability, reader):
+    roster = {'dev': writer(), reader: role('vendor/GEMINI-3-Pro'),
+              'general': role('claude-sonnet-4')}
+    result = route_call(roster, capability, **source)
+    assert names(result) == ['general']
+    assert reasons(result)[reader] == 'same_family_as_writer'
     assert result['recommended']['family'] == 'claude'
 
 
-def test_all_writer_hints_apply_together_only_to_blind_review(route_call):
+def test_writer_hints_only_affect_blind_review_and_test_design(route_call):
     roster = {'dev': writer('claude-opus-4'), 'a': role('claude-sonnet'),
               'b': role('openai/o3-mini'), 'c': role('gemini-3'), 'd': role('qwen3')}
     hints = dict(writer_teammate='dev', writer_family='GPT', writer_model='google/gemini-2')
-    result = route_call(roster, **hints)
-    assert names(result) == ['d']
-    assert all(reasons(result)[n] == 'same_family_as_writer' for n in 'abc')
-    assert names(route_call(roster, 'debug', top_k=10, **hints)) == list('abcd')
+    for capability in ('review_blind', 'test_design'):
+        result = route_call(roster, capability, **hints)
+        assert names(result) == ['d']
+        assert all(reasons(result)[n] == 'same_family_as_writer' for n in 'abc')
+    for capability in ('debug', 'architect'):
+        assert names(route_call(roster, capability, top_k=10, **hints)) == list('abcd')
 
 
 @pytest.mark.parametrize('model,hint,family', [

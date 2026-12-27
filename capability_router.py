@@ -11,12 +11,13 @@ from .teammates_consent import MAX_CONTEXT_CHARS
 
 _ACCESS_CAPABILITIES = {
     'scoped_write': ('write_small', 'write_agentic'),
-    'read_only': ('review_blind', 'architect', 'debug'),
+    'read_only': ('review_blind', 'test_design', 'architect', 'debug'),
     'web_only': ('research_public',),
     'public_only': ('research_public',),
 }
 _READER_SPECIALTIES = (
-    (('reviewer', 'tester'), 'review_blind'),
+    (('reviewer',), 'review_blind'),
+    (('tester',), 'test_design'),
     (('architect',), 'architect'),
     (('debugger',), 'debug'),
 )
@@ -69,7 +70,7 @@ def _eligibility(name, role, capability, family, writers, payload_bytes, context
     if (capability == 'write_agentic' and file_count is not None and file_count > 3
             and route != 'agy-acp' and not role.get('staged_tool_writer')):
         return 'requires_interactive'
-    if capability == 'review_blind' and family in writers:
+    if family in writers:
         return 'same_family_as_writer'
     if context_chars and not (route == 'agy-acp' and access in ('read_only', 'scoped_write')
                               or route in NATIVE_ROUTES and access == 'read_only' or route == 'bifrost-local'):
@@ -192,7 +193,9 @@ def recommend(config, snapshot, metrics, *, now, capability, writer_teammate=Non
                     recommended=None, ranked=[], excluded=[])
     roles = config['teammates']
     invalid = config.get('invalid_teammates', {})
-    writers = _writer_families(roles, invalid, writer_teammate, writer_model, writer_family)
+    writers = set()
+    if capability in ('review_blind', 'test_design'):
+        writers = _writer_families(roles, invalid, writer_teammate, writer_model, writer_family)
     ranked, excluded = [], []
     for name in sorted(roles.keys() | invalid.keys()):
         role = roles.get(name, {})

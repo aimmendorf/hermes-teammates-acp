@@ -7,7 +7,7 @@ DEFAULTS = {'teammates': {}, 'lane': 'teammates', 'claim_ttl_seconds': 900,
             'max_live_runs': 4, 'followup_context_chars': 8000, 'notify_on_completion': False,
             'roster_file': '', 'trust_notice_routing': False, 'preview_root': ''}
 ROSTER_FILE = '_roster_file'  # read() -> parse(): the file the roster came from, and any problem reading it
-CAPABILITIES = ('write_small', 'write_agentic', 'review_blind', 'architect', 'debug', 'research_public')
+CAPABILITIES = ('write_small', 'write_agentic', 'review_blind', 'test_design', 'architect', 'debug', 'research_public')
 FIELDS = {'description', 'instructions', 'toolsets', 'model', 'route', 'reasoning_effort', 'access', 'capabilities'}
 ACCESS = ('read_only', 'web_only', 'scoped_write', 'public_only')
 BIFROST_ROUTES = ('bifrost-local', 'bifrost-free')

@@ -88,6 +88,24 @@ def test_busy_before_writes(site, fields):
     assert snapshot(site.tmp_path) == before and not site.calls
 
 
+def test_preflight_visible_before_gateway_wait(site, monkeypatch):
+    from contextlib import redirect_stdout
+    from io import BytesIO, TextIOWrapper
+
+    buffer = BytesIO()
+
+    def wait(home, args):
+        plan = buffer.getvalue().decode()
+        assert str(site.dst / 'worker.py') in plan and 'fake-hermes' in plan
+        assert f'install {site.staged} -> {site.roster} SHA256' in plan
+        raise RuntimeError('gateway wait reached')
+
+    monkeypatch.setattr(deploy, 'wait_gateway', wait)
+    with TextIOWrapper(buffer, encoding='utf-8') as out, redirect_stdout(out):
+        with pytest.raises(RuntimeError, match='gateway wait reached'):
+            site.invoke('--wait-idle', '5')
+
+
 def test_wait_clears(site):
     site.state(active_agents=2)
     def clear(seconds):

@@ -269,17 +269,17 @@ def deploy(args, run):
     command = [args.hermes_exe, 'gateway', 'restart'] + (['--yes'] if args.yes else [])
     if not args.no_restart and run is subprocess.run and not shutil.which(args.hermes_exe):
         raise ValueError(f'executable not found: {args.hermes_exe}')
-    print(f'HERMES_HOME={home} source={src} destination={dst} dry-run={args.dry_run}')
+    print(f'HERMES_HOME={home} source={src} destination={dst} dry-run={args.dry_run}', flush=True)
     for rel, _, before in changes:
         if before is not None:
-            print('backup', dst / rel, '->', archive / rel)
+            print('backup', dst / rel, '->', archive / rel, flush=True)
     for rel, content, _ in changes:
-        print('install', src / rel, '->', dst / rel, 'SHA256', sha(content))
-    print('skip restart' if args.no_restart else f'run {command!r}; verify live new PID')
+        print('install', src / rel, '->', dst / rel, 'SHA256', sha(content), flush=True)
+    print('skip restart' if args.no_restart else f'run {command!r}; verify live new PID', flush=True)
     if staged:
         if prior is not None:
-            print('backup', roster, '->', saved)
-        print('install', staged, '->', roster, 'SHA256', sha(data))
+            print('backup', roster, '->', saved, flush=True)
+        print('install', staged, '->', roster, 'SHA256', sha(data), flush=True)
     old = wait_gateway(home, args)
     if args.dry_run:
         return
@@ -298,7 +298,7 @@ def deploy(args, run):
         if result.returncode:
             raise ValueError(f'gateway restart failed: exit {result.returncode}')
         new = wait_gateway(home, args, old)
-        print(f'gateway PID {old} -> {new}')
+        print(f'gateway PID {old} -> {new}', flush=True)
     if staged:
         if prior is not None:
             install(saved, prior)

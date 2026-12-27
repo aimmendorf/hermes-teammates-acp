@@ -12,8 +12,10 @@ budgets or permissions.
 ## 1. Teammates vs. `delegate_task`
 
 - Before assigning standing roles, call `teammates_recommend(capability="write_small")` with the actual capability
-  to balance supply and observed efficiency. Check `teammates_roster` for permissions. For `review_blind`, pass
-  `writer_teammate` or `writer_model` and stage the diff and criteria. For public research send only a public brief.
+  to balance supply and observed efficiency. Check `teammates_roster` for permissions.
+  Use review_blind for independent review of the staged diff against the criteria, or test_design for read-only
+  test planning. For either, pass `writer_teammate`, `writer_model` or `writer_family` when known to exclude
+  the writer's model family. For public research send only a public brief.
 - Don't interrupt for routine retries or fallbacks to healthy recommendations in an authorized pool. Get operator
   approval for interactive-only confirmation roles, scope beyond approved paths and final Review promotion.
 - **Controller split:** call `teammate_assign`, `teammate_wait`, `teammate_check` and `teammate_request_changes`

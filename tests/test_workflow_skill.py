@@ -27,7 +27,7 @@ def test_recommend_registration_and_examples(plugin):
     props = params['properties']
     assert props['top_k']['default'] == 3 and props['reserve_floor_pct']['default'] == 10
     assert set(props['capability']['enum']) == {'write_small', 'write_agentic', 'review_blind',
-                                              'architect', 'debug', 'research_public'}
+                                              'test_design', 'architect', 'debug', 'research_public'}
     for path in (SKILL, SKILL.parent / 'references/chains-and-routing.md'):
         text = path.read_text(encoding='utf-8')
         assert 'teammates_recommend(capability=' in text
