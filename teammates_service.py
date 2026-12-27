@@ -18,7 +18,7 @@ from uuid import uuid4
 from .acp_lifecycle import SUPERVISED, AcpHandle, AcpLifecycle
 from .context_review import ContextReview, automatic_context, native_runner
 from .quota_snapshot import anthropic_available, quota_for, read_snapshot
-from .teammates_config import CAPABILITIES, canonical_lane, parse
+from .teammates_config import CAPABILITIES, blocking_errors, canonical_lane, parse
 from .teammates_host import BoardMissing
 from .teammates_store import INSTANCE_ID
 
@@ -315,8 +315,8 @@ class TeammatesService:
         return row
 
     def _teammate_error(self, config, teammate):
-        if teammate in config['invalid_teammates']:
-            return error('config_error', '; '.join(config['invalid_teammates'][teammate]))
+        if problems := blocking_errors(config, teammate):
+            return error('config_error', '; '.join(problems))
         if teammate not in config['teammates']:
             return error('unknown_teammate')
         if 'access' in config['teammates'][teammate]:
@@ -358,8 +358,6 @@ class TeammatesService:
         if type(wait_seconds) is not int or not 0 <= wait_seconds <= 300:
             return error('invalid_chain', 'wait_seconds must be an integer from 0 to 300')
         config = parse(self.config_reader())
-        if config['supervised'] and config['config_errors']:
-            return error('config_error')
         for step in steps:
             refusal = self._teammate_error(config, step['teammate'])
             if not start and refusal and refusal['error'] == 'preview_only':
@@ -502,6 +500,8 @@ class TeammatesService:
         if not self.host.kanban_available:
             return error('kanban_unavailable')
         config = parse(self.config_reader())
+        if problems := blocking_errors(config, teammate):
+            return error('config_error', '; '.join(problems))
         if config['supervised']:
             return error('preview_only', 'Use a scoped revision with board, card, explicit goal, time_limit_seconds and acceptance_check.')
         if self.host.lane_is_profile(config['lane']) is True:
@@ -1377,10 +1377,10 @@ class TeammatesService:
                                                                config['trust_notice_routing']))
         selected = teammate
         if selected is not None:
+            if problems := blocking_errors(config, selected):
+                return error('config_error', '; '.join(problems))
             if selected not in config['teammates']:
                 return error('unknown_teammate')
-            if selected in config['invalid_teammates']:
-                return error('config_error', '; '.join(config['invalid_teammates'][selected]))
         snapshot = read_snapshot() if config['supervised'] else None
         teammates = []
         for name, teammate in config['teammates'].items():
@@ -1397,21 +1397,21 @@ class TeammatesService:
                     teammates[-1]['unsupported'] = []  # Native feature probes do not describe ACP.
                     acp = self.host.acp
                     if (isinstance(acp, AcpLifecycle) and acp.supports_role(teammate)
-                            and not config['config_errors'] and not self.host.isolated):
+                            and not config['global_config_errors'] and not self.host.isolated):
                         teammates[-1].update(preview_only=False, admission='automatic')
                 elif teammate['route'] in ('bifrost-local', 'bifrost-free'):
                     from .bifrost_runner import runner_for
-                    if not self.host.isolated and not config['config_errors'] and runner_for(self.host, teammate):
+                    if not self.host.isolated and not config['global_config_errors'] and runner_for(self.host, teammate):
                         teammates[-1].update(preview_only=False, admission='automatic', unsupported=[])
                 elif teammate['route'] == 'anthropic' and not anthropic_available(snapshot):
                     teammates[-1].update(preview_only=True, admission='unavailable')
                 elif teammate.get('staged_writer') or teammate.get('staged_tool_writer'):
                     from .codex_writer import automatic_writer
-                    if (not self.host.isolated and not config['config_errors']
+                    if (not self.host.isolated and not config['global_config_errors']
                             and automatic_writer(native_runner(self.host, teammate), teammate)):
                         teammates[-1].update(preview_only=False, admission='automatic', unsupported=[])
                 elif (type(reviewer := native_runner(self.host, teammate)) is ContextReview and reviewer.supports_role(teammate)
-                      and not self.host.isolated and not config['config_errors']):
+                      and not self.host.isolated and not config['global_config_errors']):
                     if automatic_context(reviewer, teammate):
                         teammates[-1].update(preview_only=False, admission='automatic', unsupported=[])
                     elif callable(getattr(self.host.ctx, 'ask_choice', None)):

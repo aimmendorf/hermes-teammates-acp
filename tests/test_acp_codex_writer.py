@@ -99,6 +99,22 @@ def test_writer_model_boundary():
         assert not codex_writer_role(dict(role, model=invalid))
 
 
+def test_writer_survives_invalid_peer(writer):
+    from test_acp_scope import dispatch
+
+    writer.rig.raw['teammates']['experimental_role'] = {'unknown_key': True}
+    service = writer.rig.service
+    roster = service.roster('owner', teammate=ROLE, include_runs=False)
+    assert roster['config_errors'] and roster['invalid_teammates'][0]['name'] == 'experimental_role'
+    role, = roster['teammates']
+    assert role['admission'] == 'automatic' and not role['preview_only']
+    result = service.recommend(dict(capability='write_small', top_k=10))
+    assert ROLE in {r['teammate'] for r in result['ranked']}
+    assert ('experimental_role', 'invalid_role') in {(r['teammate'], r['reason']) for r in result['excluded']}
+    assert writer.stage()['approval'] == 'policy'
+    assert dispatch(writer)['status'] == 'succeeded'
+
+
 def test_codex_staged_writer(writer):
     from test_acp_scope import dispatch
 

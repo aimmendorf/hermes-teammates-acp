@@ -144,6 +144,6 @@ def register(ctx):
             token_receipts = True
     except Exception:
         logger.debug('teammates token hooks unavailable')
-    if config['supervised'] and not config['config_errors']:
+    if config['supervised'] and not config['global_config_errors']:
         # A crashed claim must not wait for a new assignment or the first user tool call.
         get_service()

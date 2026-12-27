@@ -69,6 +69,10 @@ def canonical_lane(value):
     return value.strip().lower() if value is not None else None
 
 
+def blocking_errors(config, name):
+    return config['global_config_errors'] or config['invalid_teammates'].get(name, [])
+
+
 def parse(raw):
     errors, teammates, invalid = [], {}, {}
     if not isinstance(raw, dict):
@@ -116,11 +120,15 @@ def parse(raw):
         isinstance(row, dict) and ('access' in row or row.get('route') in ('agy-acp', *BIFROST_ROUTES))
         for row in configured.values())
     result['supervised'] = supervised
+    # The flat list below also includes role diagnostics and clipping notices.
+    result['global_config_errors'] = errors.copy()
     for name, values in configured.items():
         if not isinstance(name, str) or not NAME.fullmatch(name):
-            name = str(name)[:300]
-            errors.append(f'invalid teammate name: {name}')
-            invalid[name] = errors[-1:]
+            label = str(name)[:300]
+            errors.append(f'invalid teammate name: {label}')
+            if not isinstance(name, str):
+                result['global_config_errors'].append(errors[-1])
+            invalid[label] = errors[-1:]
             continue
         if not isinstance(values, dict):
             errors.append(f'{name}: expected dict')
@@ -226,6 +234,12 @@ def parse(raw):
         if len(errors) > start:
             invalid[name] = errors[start:]
         errors.extend(warnings)
+    # Validate dependencies only after both roles have been parsed, in either order.
+    if supervised:
+        for name in teammates:
+            if name.endswith('_backup') and name not in invalid and name.removesuffix('_backup') in invalid:
+                errors.append(f'{name}: backup requires a valid primary')
+                invalid[name] = errors[-1:]
     with _log_lock:
         for message in errors:
             if message not in _logged_errors:

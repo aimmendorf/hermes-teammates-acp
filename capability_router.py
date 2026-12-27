@@ -187,6 +187,9 @@ def recommend(config, snapshot, metrics, *, now, capability, writer_teammate=Non
               writer_model=None, writer_family=None, payload_bytes=None, context_chars=None,
               file_count=None, reserve_floor_pct=10, top_k=3):
     """Rank eligible teammates without consulting a clock, provider, store or runner."""
+    if config.get('global_config_errors'):
+        return dict(ok=False, error='config_error', message='; '.join(config['global_config_errors']),
+                    recommended=None, ranked=[], excluded=[])
     roles = config['teammates']
     invalid = config.get('invalid_teammates', {})
     writers = _writer_families(roles, invalid, writer_teammate, writer_model, writer_family)

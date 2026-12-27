@@ -141,6 +141,15 @@ def test_failure_blocks_only_selected_board(boards, launch):
     assert tasks(boards, 'client-a') == []
 
 
+def test_chain_with_invalid_peer(boards):
+    boards.raw['teammates']['experimental'] = dict(unknown_key=True)
+    blocked = call(boards, 'teammate_chain', steps=[dict(title='Test', teammate='experimental')],
+                   board='client-b', start=True)
+    assert blocked['error'] == 'config_error' and not boards.calls
+    reply = call(boards, 'teammate_chain', steps=STEPS, board='client-b', start=True)
+    assert reply['ok'] and reply['started']['ok'], reply
+
+
 def test_chain_board_digest_links_start_and_parent_results(boards):
     reply = call(boards, 'teammate_chain', steps=STEPS, board='client-b', start=True)
     assert reply['ok'] and reply['started']['ok'], reply

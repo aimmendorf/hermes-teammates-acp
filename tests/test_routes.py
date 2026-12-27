@@ -68,6 +68,40 @@ def preview(rig, tmp_path):
     assert not (tmp_path / 'runs.db').exists()
 
 
+@pytest.mark.parametrize('settings', [dict(lane='-'), dict(unknown=True),
+                                      dict(_roster_file={'errors': ['missing roster']})])
+def test_global_failure_blocks_every_role(rig, settings):
+    from hermes_teammates.teammates_config import parse
+    rig.raw.update(settings)
+    config = parse(rig.raw)
+    assert config['global_config_errors'] == config['config_errors']
+    service = rig.service
+    assert service.recommend(dict(capability='debug'))['error'] == 'config_error'
+    for name in config['teammates']:
+        assert service.assign('owner', name, 'blocked')['error'] == 'config_error'
+        assert service.chain('owner', [dict(title='blocked', teammate=name)])['error'] == 'config_error'
+    assert not rig.lifecycle.requests
+
+
+def test_role_errors_are_local(preview, rig):
+    from hermes_teammates.teammates_config import parse
+    roles = rig.raw['teammates']
+    roles['worker']['description'] = 'x' * 301
+    roles['experimental_backup'] = dict(roles['worker'])
+    roles['experimental'] = dict(roles['worker'], unknown_key=True)
+    roles['broken'] = None
+    config = parse(rig.raw)
+    assert not config['global_config_errors'] and 'worker' not in config['invalid_teammates']
+    assert any('description' in e for e in config['config_errors'])
+    assert preview()['ok']
+    for name in ('experimental', 'experimental_backup', 'broken'):
+        expected = '; '.join(config['invalid_teammates'][name])
+        assert preview(teammate=name)['message'] == expected
+        assert rig.service.request_changes('owner', 't_card', 'fix', name)['message'] == expected
+    rig.raw['lane'] = '-'
+    assert preview()['error'] == 'config_error'
+
+
 def test_preview_through_assignment_tool(preview, rig):
     from hermes_teammates.teammates_tools import schema
     result = preview(board='example', kanban_task='t_example')

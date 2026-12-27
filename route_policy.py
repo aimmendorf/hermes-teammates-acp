@@ -6,7 +6,8 @@ import stat
 from pathlib import Path
 
 from .quota_snapshot import quota_for, read_snapshot
-from .teammates_config import NATIVE_ROUTES, bifrost_kind, codex_writer_role, parse, staged_tool_writer_role
+from .teammates_config import (NATIVE_ROUTES, bifrost_kind, blocking_errors, codex_writer_role,
+                               parse, staged_tool_writer_role)
 from .teammates_service import error, role_hash
 
 _PREVIEW_KEYS = {'preview', 'teammate', 'goal', 'board', 'kanban_task', 'writable_paths', 'source_root', 'read_paths',
@@ -147,9 +148,9 @@ def preview_assignment(service, args, *, config=None):
     if config is None:
         config = parse(service.config_reader())
     name = args.get('teammate')
-    if not isinstance(name, str) or name not in config['teammates']:
-        return error('unknown_teammate')
-    if 'fork_from_run_id' in args:
+    problems = blocking_errors(config, name if isinstance(name, str) else None)
+    if ('fork_from_run_id' in args and not config['global_config_errors']
+            and isinstance(name, str) and name in config['teammates']):
         from .acp_sessions import blind_role
         role = config['teammates'][name]
         source = args['fork_from_run_id']
@@ -157,8 +158,10 @@ def preview_assignment(service, args, *, config=None):
                 or role.get('access') not in ('read_only', 'scoped_write') or role.get('web_research')
                 or not isinstance(source, str) or not source.strip() or len(source) > 128 or not args.get('source_root')):
             return error('invalid_fork', 'Forks require a private AGY project role; tester and reviewer must be blind.')
-    if config['config_errors']:
-        return error('config_error', '; '.join(config['config_errors'])[:2000])
+    if problems:
+        return error('config_error', '; '.join(problems))
+    if not isinstance(name, str) or name not in config['teammates']:
+        return error('unknown_teammate')
     role = config['teammates'][name]
     if not role.get('access'):
         return error('config_error', 'A preview requires a supervised role with explicit access.')
