@@ -39,10 +39,12 @@ def tools(writer, monkeypatch):
     role['staged_tool_writer'] = True
     assert isinstance(writer.rig.host.tool_writer, CodexStagedToolWriter)
     writer.turns = [[view('spec.txt')], [edit(), create()], [DONE]]
+    writer.headers = []
 
     def receive(request):
         index = len(writer.requests)
         writer.requests.append(json.loads(request.content))
+        writer.headers.append(request.headers)
         writer.before_reply()
         items = []
         for i, item in enumerate(writer.turns[index]):
@@ -89,11 +91,21 @@ def test_staged_tool_review(tools):
         assert all(t['type'] == 'function' for t in body['tools'])
         assert 'UNLISTED' not in str(body) and str(tools.source) not in str(body)
     assert {t['name'] for t in first['tools']} == {'view_file', 'search_file', 'edit_file', 'write_file'}
+    assert all(not ({'oneOf', 'anyOf', 'not'} & t['parameters'].keys()) for t in first['tools'])
     assert first['tools'] == second['tools'] == last['tools']
     key = first['prompt_cache_key']
     assert key.isascii() and 0 < len(key) <= 64
     assert all(body['prompt_cache_key'] == key for body in tools.requests)
-    brief = json.loads(first['input'][0]['content'])
+    assert len(tools.headers) == len(tools.requests)
+    for headers, body in zip(tools.headers, tools.requests):
+        assert headers['session_id'] == row['run_id'] and headers['x-client-request-id'] == key
+        assert body['model'] == 'gpt-6.3-astra' and 'instructions' not in body
+        developer = body['input'][0]
+        assert developer == first['input'][0] and developer['type'] == 'message'
+        assert developer['role'] == 'developer' and body['input'][1]['role'] == 'user'
+        part, = developer['content']
+        assert part['type'] == 'input_text' and 'Use only the supplied staged functions' in part['text']
+    brief = json.loads(first['input'][1]['content'])
     assert 'files' not in brief and brief['new_paths'] == [CREATE['path']]
     assert brief['file_manifest'] == {p: dict(lines=len(tools.saved[p].splitlines()), bytes=len(tools.saved[p]))
                                       for p in ('spec.txt', 'src.py')}
@@ -111,6 +123,14 @@ def test_staged_tool_review(tools):
     assert (bundle / 'staged' / CREATE['path']).read_bytes() == CREATE['content'].encode()
     assert not (bundle / 'staged/spec.txt').exists() and 'Updated result.' in row['summary']
     # The shared writer fixture also checks every live file and the absent directory on teardown.
+
+
+def test_legacy_instructions(tools):
+    tools.rig.raw['teammates'][ROLE]['model'] = tools.model = 'gpt-5.4'
+    assert dispatch(tools)['status'] == 'succeeded'
+    for body in tools.requests:
+        assert 'Use only the supplied staged functions' in body['instructions']
+        assert body['input'][0]['role'] == 'user'
 
 
 def test_search_file(tools):
@@ -168,9 +188,60 @@ def test_denied_reads_and_pagination(tools):
     assert outputs(tools.requests[2])[-2]['content'] == 'line\n' * 100
 
 
+HUNK = dict(target='return 1', replacement='return 2')
+
+
+def batch(*edits):
+    return call('edit_file', path='src.py', edits=edits)
+
+
+def test_ordered_batch(tools):
+    tools.turns = [[batch(HUNK, dict(target='return 2', replacement='return 4'))], [DONE]]
+    row = dispatch(tools)
+    assert row['status'] == 'succeeded'
+    assert outputs(tools.requests[1]) == [{'ok': True}]
+    staged = tools.artifacts / row['run_id'] / 'staged/src.py'
+    assert staged.read_bytes() == tools.saved['src.py'].replace(b'1', b'4')
+
+
+def test_batch_rollback_and_recovery(tools):
+    tools.turns = [[batch(HUNK, dict(HUNK, target='missing')), view()], [edit(target='aa')], [edit()], [DONE]]
+    row = dispatch(tools)
+    assert row['status'] == 'succeeded'
+    miss, source, ambiguous, success = outputs(tools.requests[-1])
+    assert 'not found' in miss['error'] and miss['errors_remaining'] == 4
+    assert source['content'].encode() == tools.saved['src.py']
+    assert 'ambiguous' in ambiguous['error'] and ambiguous['errors_remaining'] == 3
+    assert success == {'ok': True}
+
+
+def test_sixth_miss_refused(tools):
+    tools.turns = [[edit(), *[edit(target='missing')] * 5], [edit(target='aa')], [DONE]]
+    row = dispatch(tools)
+    assert row['status'] == 'failed' and not list(tools.artifacts.iterdir())
+    assert len(tools.requests) == 2 and outputs(tools.requests[1])[-1]['errors_remaining'] == 0
+    assert 'Too many failed staged edits' in row['error']
+
+
+@pytest.mark.parametrize('turns,calls', [(29, 30), (1, 88)])
+def test_budget_warning(tools, turns, calls):
+    tools.turns = [[view()]] * (turns - 1) + [[view()] * (calls - turns) + [edit()], [DONE]]
+    assert dispatch(tools)['status'] == 'succeeded'
+    results = outputs(tools.requests[-1])
+    assert all('budget_warning' not in result for result in results[:-1])
+    warning = results[-1]['budget_warning']
+    assert f'{32 - turns} turns' in warning and f'{96 - calls} calls' in warning
+    assert 'without tool calls' in warning
+
+
 @pytest.mark.parametrize('bad', [edit('spec.txt'), edit('../src.py'), edit(CREATE['path']),
                                  create('unlisted'), create('src.py'), create('spec.txt'),
-                                 edit(target='aa'), edit(target=''), edit(target='return 3'),
+                                 edit(target=''), edit(target='return 3'), edit(target=1), edit(replacement='\0'),
+                                 batch(), batch(*[HUNK] * 33), batch(None), batch(dict(HUNK, extra=True)),
+                                 batch(dict(HUNK, target='missing'), dict(HUNK, replacement=None)),
+                                 call('edit_file', path='src.py', edits=[HUNK], **HUNK),
+                                 call('edit_file', path='src.py', edits=HUNK),
+                                 call('write_file', path=CREATE['path'], content='x', overwrite=True),
                                  call('shell', command='never'), {'type': 'web_search_call', 'status': 'completed'}])
 def test_forbidden_tail_never_publishes(tools, bad):
     tools.turns = [[edit(), bad], [DONE]]
@@ -188,10 +259,10 @@ def test_loop_refusals(tools, case):
         tools.turns = [[view('unlisted')] * 5, [view(), view('unlisted')], [DONE]]
         expected = 2
     elif case == 'turns':
-        tools.turns = [[view()]] * 25
-        expected = 24
+        tools.turns = [[edit()]] + [[view()]] * 31 + [[DONE]]
+        expected = 32
     elif case == 'calls':
-        tools.turns = [[view()] * 64, [view()], [DONE]]
+        tools.turns = [[edit()] + [view()] * 95, [view()], [DONE]]
         expected = 2
     elif case == 'usage':
         tools.usage['total_tokens'] += 1
